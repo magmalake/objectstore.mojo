@@ -159,6 +159,11 @@ echo "== running tests"
 ./build/objectstore-test
 STATUS=$?
 
+# Reads over S3 must not keep freed bodies resident (objectstore#46): the
+# same binary, in a process of its own, because a peak can't be taken back.
+echo "== read memory check"
+OBJECTSTORE_READ_MEMORY=1 ./build/objectstore-test || STATUS=1
+
 # Processes, not threads, sharing one block cache directory, some killed with
 # SIGKILL midway: the same binary in worker mode, over in-memory objects (the
 # cache does not depend on the backend, so this runs once).
@@ -183,11 +188,14 @@ if [ -n "$DEPS" ]; then
         echo
         echo 'from std.testing import TestSuite'
         echo 'from requests_backend_test import before_tests'
+        echo 'from objectstore_test import read_memory_check'
         for t in $tests; do echo "from objectstore_test import $t"; done
         echo
         echo
         echo 'def main() raises:'
         echo '    before_tests()'
+        echo '    if read_memory_check():'
+        echo '        return'
         printf '    TestSuite.discover_tests[('
         for t in $tests; do printf '%s, ' "$t"; done
         echo ')]().run()'
@@ -206,6 +214,8 @@ if [ -n "$DEPS" ]; then
         echo "== objectstore_test has $want tests and the requests backend ran ${ran:-0}" >&2
         STATUS=1
     fi
+    echo "== read memory check on the requests backend"
+    OBJECTSTORE_READ_MEMORY=1 ./build/requests-backend-test || STATUS=1
     # Behaviour still missing upstream, each a test that fails today
     # (tests/requests_gaps_test.mojo). Reported, never fatal: the run's
     # status is the suite's. A gap that passes has been fixed upstream.

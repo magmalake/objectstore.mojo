@@ -13,6 +13,7 @@ from std.os.path import exists as path_exists
 from std.ffi import OwnedDLHandle, c_int, c_size_t, external_call
 from std.subprocess import run
 from std.sys import exit
+from std.sys.info import CompilationTarget
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 from std.time import sleep
 
@@ -948,6 +949,48 @@ def test_http_request_many() raises:
     assert_true(
         second[1] - first[1] <= 2, "the second batch reused its connections"
     )
+
+
+def test_http_body_not_the_range_asked() raises:
+    """A ranged GET is received into a buffer of the range's length (shim
+    ABI 6). An answer shorter than that, longer (a server that ignored the
+    Range), or chunked and longer, comes back whole and unchanged, alone and
+    in a batch."""
+    var base = _http_base()
+    if base == "":
+        print("SKIP test_http_body_not_the_range_asked: no server")
+        return
+    var c = HttpClient()
+    # /status/200 ignores Range and answers 22 bytes.
+    var want = String('{"error":"status 200"}')
+    var short = c.get(base + "/status/200", List[Header](), 0, 99)
+    assert_equal(short.text(), want)
+    var long = c.get(base + "/status/200", List[Header](), 0, 3)
+    assert_equal(long.text(), want)
+    # 3 MiB, chunked: no Content-Length to size the spill from.
+    var n = 3 * 1024 * 1024 + 5
+    var chunked = c.get(base + "/bigchunked/" + String(n), List[Header](), 0, 9)
+    assert_equal(len(chunked.body), n)
+    assert_equal(chunked.body[0], UInt8(ord("x")))
+    assert_equal(chunked.body[n - 1], UInt8(ord("x")))
+    var reqs = List[BatchRequest]()
+    reqs.append(BatchRequest.get(base + "/status/200", List[Header](), 0, 99))
+    reqs.append(BatchRequest.get(base + "/status/200", List[Header](), 0, 3))
+    reqs.append(
+        BatchRequest.get(
+            base + "/bigchunked/" + String(n), List[Header](), 0, 9
+        )
+    )
+    reqs.append(
+        BatchRequest.get(base + "/files/digits.txt", List[Header](), 10, 109)
+    )
+    var got = c.request_many(reqs)
+    assert_equal(got[0].text(), want)
+    assert_equal(got[1].text(), want)
+    assert_equal(len(got[2].body), n)
+    assert_equal(got[2].body[n - 1], UInt8(ord("x")))
+    assert_equal(got[3].status, 206)
+    assert_equal(got[3].text(), _digits(10, 100))
 
 
 def test_http_request_many_transport_failure() raises:
@@ -3305,11 +3348,100 @@ def _cache_worker(dir: String) raises -> Int:
     return wrong
 
 
+comptime _MEMORY_OBJECT_BYTES = 16 * 1024 * 1024
+comptime _MEMORY_ROUNDS = 8
+comptime _MEMORY_BOUND = 64 * 1024 * 1024
+"""How far the peak resident size may grow over `_MEMORY_ROUNDS` rounds of
+reads after the first. Each round reads the object four ways, 64 MiB in all:
+on macOS, before objectstore#46 was fixed, three of them left their body
+resident and the peak grew by about 400 MiB."""
+
+
+def _peak_rss_bytes() -> Int:
+    """The process's peak resident size, from getrusage."""
+    var usage = List[Int64](length=32, fill=0)
+    _ = external_call["getrusage", c_int](c_int(0), usage.unsafe_ptr())
+    # ru_maxrss follows two struct timevals: bytes on macOS, KiB on Linux.
+    comptime if CompilationTarget.is_macos():
+        return Int(usage[4])
+    else:
+        return Int(usage[4]) * 1024
+
+
+def _read_four_ways(io: FileIOResolver, loc: String, n: Int) raises:
+    """One ranged GET, the same through `read_ranges_many`, a whole-object
+    GET and a two-range batch, each result checked and dropped."""
+    var a = io.read_range(loc, 0, n)
+    assert_equal(len(a), n)
+    assert_equal(a[n - 1], UInt8((n - 1) % 251))
+    var locs: List[String] = [loc]
+    var rs = List[List[ByteRange]]()
+    rs.append([ByteRange(0, n)])
+    var b = io.read_ranges_many(locs, rs)
+    assert_equal(len(b[0][0]), n)
+    var c = io.read_all(loc)
+    assert_equal(len(c), n)
+    assert_equal(c[n // 2], UInt8((n // 2) % 251))
+    var half = n // 2
+    var d = io.read_ranges(
+        loc, [ByteRange(0, half - 2 * 1024 * 1024), ByteRange(half, half)]
+    )
+    assert_equal(len(d[1]), half)
+
+
+def read_memory_check() raises -> Bool:
+    """`OBJECTSTORE_READ_MEMORY=1`: the bounded-memory check of reads over
+    S3 (objectstore#46), instead of the suite. It runs in a process of its
+    own because a peak can't be taken back. Reads a 16 MiB object four ways,
+    once to settle, then `_MEMORY_ROUNDS` times more, dropping every result,
+    and raises if the peak resident size grew by `_MEMORY_BOUND` or more.
+    Returns False, having done nothing, without the variable."""
+    if getenv("OBJECTSTORE_READ_MEMORY", "") != "1":
+        return False
+    if _s3_endpoint() == "":
+        print("SKIP read memory check: no S3 server")
+        return True
+    var io = _minio_io()
+    var n = _MEMORY_OBJECT_BYTES
+    var data = List[UInt8](capacity=n)
+    for i in range(n):
+        data.append(UInt8(i % 251))
+    var loc = String("s3://") + _s3_bucket() + "/memory/object.bin"
+    io.write(loc, Span(data))
+    data = List[UInt8]()
+    _read_four_ways(io, loc, n)
+    var before = _peak_rss_bytes()
+    for _ in range(_MEMORY_ROUNDS):
+        _read_four_ways(io, loc, n)
+    var grown = _peak_rss_bytes() - before
+    io.delete(loc)
+    print(
+        "read memory check: peak resident size grew",
+        grown // (1024 * 1024),
+        "MiB over",
+        _MEMORY_ROUNDS,
+        "rounds (bound",
+        _MEMORY_BOUND // (1024 * 1024),
+        "MiB)",
+    )
+    if grown >= _MEMORY_BOUND:
+        raise Error(
+            "read memory check: peak resident size grew by "
+            + String(grown // (1024 * 1024))
+            + " MiB, bound "
+            + String(_MEMORY_BOUND // (1024 * 1024))
+            + " MiB"
+        )
+    return True
+
+
 def main() raises:
     var worker = getenv("OBJECTSTORE_CACHE_WORKER", "")
     if worker != "":
         # A process of the shared-directory test, not the test suite.
         if _cache_worker(worker) > 0:
             exit(1)
+        return
+    if read_memory_check():
         return
     TestSuite.discover_tests[__functions_in_module()]().run()
