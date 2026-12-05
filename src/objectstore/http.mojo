@@ -579,6 +579,30 @@ struct Response(Copyable, Movable):
             )
 
 
+def suffix_range_header(n: Int) -> Header:
+    """`Range: bytes=-n`, RFC 9110's "the last `n` bytes". The transports
+    spell only `start-end` and `start-` ranges, so this one is a header."""
+    return Header("Range", "bytes=-" + String(n))
+
+
+def suffix_body(mut r: Response, n: Int, what: String) raises -> List[UInt8]:
+    """The last `n` bytes from the answer to a suffix-range `GET`: the body
+    of a 206, the tail of a 200 from a server that ignored the `Range`, and
+    nothing for a 416, which is how S3 answers it on an empty object. An
+    object shorter than `n` comes back whole, as HTTP has it. The body is
+    taken out of `r`; its status and headers stay."""
+    if r.status == 416:
+        return List[UInt8]()
+    r.raise_for_status(what)
+    if r.status == 206 or len(r.body) <= n:
+        var body = List[UInt8]()
+        swap(body, r.body)
+        return body^
+    var out = List[UInt8](capacity=n)
+    out.extend(Span(r.body)[len(r.body) - n : len(r.body)])
+    return out^
+
+
 def parse_headers(raw: String) -> List[Header]:
     """Parses curl's raw header text into pairs.
 

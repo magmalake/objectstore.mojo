@@ -4,6 +4,18 @@
 
 - A local-disk block cache for remote reads, off by default: set
   `block-cache.directory` (see the README).
+- Block cache: fetched blocks are checked against their version
+  (`If-Match`, and the answer's ETag or Last-Modified), so an object
+  overwritten between the `HEAD` and the `GET`s is never cached under its old
+  ETag.
+- Block cache: no `HEAD` when none of a read's blocks is cached.
+- Block cache: `block-cache.version-max-age-ms` and
+  `block-cache.min-free-bytes`, both off by default.
+
+### Fixed
+
+- An uncached S3 suffix read (negative offset) returned the whole object;
+  it now sends `Range: bytes=-N`.
 
 ## 0.4.2 - 2026-11-04
 

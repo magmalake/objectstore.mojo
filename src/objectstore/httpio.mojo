@@ -12,8 +12,21 @@ That is handled rather than trusted: a `200` where a `206` was expected is
 sliced locally, so the caller always gets the bytes it asked for.
 """
 
-from .http import BatchRequest, Header, HttpClient, Response
-from .ranges import ByteRange, RangeReader, assemble, plan_ranges
+from .http import (
+    BatchRequest,
+    Header,
+    HttpClient,
+    Response,
+    suffix_body,
+    suffix_range_header,
+)
+from .ranges import (
+    ByteRange,
+    RangeReader,
+    assemble_parts,
+    is_suffix,
+    plan_ranges,
+)
 
 
 @fieldwise_init
@@ -81,33 +94,23 @@ struct HttpInputFile(Copyable, Movable, RangeReader):
         (`bytes=-N`), the way HTTP itself spells "the last N bytes"."""
         if length <= 0:
             return List[UInt8]()
-        var r: Response
         if offset < 0:
-            # RFC 9110 suffix-range: `Range: bytes=-N`. The shim spells an
-            # open-ended range as `start-`, so this one is sent verbatim.
             var headers = List[Header]()
-            headers.append(Header("Range", "bytes=-" + String(length)))
-            r = self.client.get(self.url, self._with(headers^))
-        else:
-            r = self.client.get(
-                self.url, self.headers.copy(), offset, offset + length - 1
-            )
+            headers.append(suffix_range_header(length))
+            var s = self.client.get(self.url, self._with(headers^))
+            return suffix_body(s, length, "objectstore.httpio: GET " + self.url)
+        var r = self.client.get(
+            self.url, self.headers.copy(), offset, offset + length - 1
+        )
         r.raise_for_status("objectstore.httpio: GET " + self.url)
         if r.status == 206:
             return r.body.copy()
         # 200: the server ignored the Range and sent everything. Slice it.
-        var start = offset
-        if start < 0:
-            start = len(r.body) + start
-            if start < 0:
-                start = 0
-        var end = start + length
-        if end > len(r.body):
-            end = len(r.body)
-        if start >= end:
+        var end = min(offset + length, len(r.body))
+        if offset >= end:
             return List[UInt8]()
-        var out = List[UInt8](capacity=end - start)
-        out.extend(Span(r.body)[start:end])
+        var out = List[UInt8](capacity=end - offset)
+        out.extend(Span(r.body)[offset:end])
         return out^
 
     def read_ranges(self, ranges: List[ByteRange]) raises -> List[List[UInt8]]:
@@ -117,23 +120,47 @@ struct HttpInputFile(Copyable, Movable, RangeReader):
         row group whose column chunks are laid out consecutively becomes a
         single `Range` request, and the bytes of the columns the scan skipped
         are read and thrown away — which is cheaper than the round trip that
-        would have avoided them. The groups are fetched at once.
+        would have avoided them. The groups, and any suffix ranges, are
+        fetched at once.
         """
+        var answers = List[Response]()
+        return self.fetch_ranges(ranges, List[Header](), answers)
+
+    def fetch_ranges(
+        self,
+        ranges: List[ByteRange],
+        extra: List[Header],
+        mut answers: List[Response],
+    ) raises -> List[List[UInt8]]:
+        """`read_ranges` with `extra` headers on every request. `answers`
+        gets the responses (status and headers; their bodies are taken), one
+        per request: the coalesced groups, then the suffix ranges. A 412 (a
+        failed `If-Match`) is not raised: its ranges come back empty, and
+        acting on it is the caller's job."""
         var plan = plan_ranges(ranges)
         var reqs = List[BatchRequest](capacity=len(plan.fetches))
         for ref f in plan.fetches:
             reqs.append(
                 BatchRequest.get(
                     self.url,
-                    self.headers.copy(),
+                    self._with(extra.copy()),
                     f.offset,
                     f.offset + f.length - 1,
                 )
             )
+        for ref r in ranges:
+            if is_suffix(r):
+                var hs = extra.copy()
+                hs.append(suffix_range_header(r.length))
+                reqs.append(BatchRequest.get(self.url, self._with(hs^)))
         var resps = self.client.request_many(reqs)
-        var bufs = List[List[UInt8]](capacity=len(resps))
-        for k in range(len(resps)):
-            resps[k].raise_for_status("objectstore.httpio: GET " + self.url)
+        var what = "objectstore.httpio: GET " + self.url
+        var bufs = List[List[UInt8]](capacity=len(plan.fetches))
+        for k in range(len(plan.fetches)):
+            if resps[k].status == 412:
+                bufs.append(List[UInt8]())
+                continue
+            resps[k].raise_for_status(what)
             if resps[k].status == 206:
                 var body = List[UInt8]()
                 swap(body, resps[k].body)
@@ -145,8 +172,23 @@ struct HttpInputFile(Copyable, Movable, RangeReader):
             var piece = List[UInt8]()
             if f.offset < end:
                 piece.extend(Span(resps[k].body)[f.offset : end])
+            resps[k].body = List[UInt8]()
             bufs.append(piece^)
-        return assemble(self, plan, ranges, bufs^)
+        var alone = List[List[UInt8]]()
+        var at = len(plan.fetches)
+        for k in range(len(ranges)):
+            if plan.group[k] >= 0:
+                continue
+            if not is_suffix(ranges[k]):
+                alone.append(List[UInt8]())
+                continue
+            if resps[at].status == 412:
+                alone.append(List[UInt8]())
+            else:
+                alone.append(suffix_body(resps[at], ranges[k].length, what))
+            at += 1
+        answers = resps^
+        return assemble_parts(plan, ranges, bufs^, alone^)
 
 
 @fieldwise_init

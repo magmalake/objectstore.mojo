@@ -11,7 +11,9 @@ from std.collections import Dict
 from std.os import getenv, setenv, unsetenv
 from std.os.path import exists as path_exists
 from std.ffi import OwnedDLHandle, c_int, c_size_t, external_call
+from std.subprocess import run
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
+from std.time import sleep
 
 from sigv4_vectors import sigv4_cases
 
@@ -35,6 +37,9 @@ from objectstore.blockcache import (
     BlockCache,
     BlockCacheConfig,
     BlockSource,
+    OBJECT_CHANGED,
+    _floor_budget,
+    free_bytes,
     parse_size,
 )
 from objectstore.fileio import (
@@ -2028,6 +2033,112 @@ def test_s3_read_ranges_at_once() raises:
     io.delete(loc)
 
 
+def test_s3_suffix_reads() raises:
+    """ "The last N bytes" of an S3 object, without the cache: one ranged GET
+    (`Range: bytes=-N`), no HEAD, and the whole object when N is larger than
+    it, as HTTP does. Alone, among other ranges, and across files."""
+    if _s3_endpoint() == "":
+        print("SKIP test_s3_suffix_reads: no S3 server")
+        return
+    var io = _minio_io()
+    var n = 300_000
+    var data = _pattern(n, 11)
+    var loc = String("s3://") + _s3_bucket() + "/suffix/obj.bin"
+    io.write(loc, Span(data))
+    var f = io.new_input(loc)
+
+    reset_pool_stats()
+    reset_batch_stats()
+    var tail = f.read_range(-8, 8)
+    _check_range(tail, data, n - 8, 8)
+    if shim_abi() >= 4:
+        assert_equal(pool_stats()[0], 1)
+        assert_equal(batch_stats()[0], 0)
+
+    # More than the object holds: all of it.
+    var all = f.read_range(-(n + 100), n + 100)
+    assert_equal(len(all), n)
+    assert_true(all == data)
+
+    # Among other ranges: the suffix goes out in the same batch.
+    var want: List[ByteRange] = [
+        ByteRange(0, 4),
+        ByteRange(-1000, 1000),
+        ByteRange(200_000, 50),
+    ]
+    reset_pool_stats()
+    reset_batch_stats()
+    var got = f.read_ranges(want)
+    assert_equal(len(got), 3)
+    _check_range(got[0], data, 0, 4)
+    _check_range(got[1], data, n - 1000, 1000)
+    _check_range(got[2], data, 200_000, 50)
+    if shim_abi() >= 4:
+        assert_equal(batch_stats()[0], 2)
+        assert_equal(pool_stats()[0], 0)
+
+    # Several files' footers at once, as a scan asks for them.
+    var other = String("s3://") + _s3_bucket() + "/suffix/other.bin"
+    var data2 = _pattern(5000, 12)
+    io.write(other, Span(data2))
+    var tails: List[List[ByteRange]] = [
+        [ByteRange(-64, 64)],
+        [ByteRange(-6000, 6000), ByteRange(10, 10)],
+    ]
+    reset_pool_stats()
+    reset_batch_stats()
+    var many = io.read_ranges_many([loc, other], tails)
+    _check_range(many[0][0], data, n - 64, 64)
+    assert_true(many[1][0] == data2)
+    _check_range(many[1][1], data2, 10, 10)
+    if shim_abi() >= 4:
+        assert_equal(batch_stats()[0], 3)
+        assert_equal(pool_stats()[0], 0)
+
+    # An empty object has no last bytes.
+    var empty = String("s3://") + _s3_bucket() + "/suffix/empty.bin"
+    io.write(empty, Span(List[UInt8]()))
+    assert_equal(len(io.new_input(empty).read_range(-8, 8)), 0)
+    for ref l in [loc, other, empty]:
+        io.delete(l)
+
+
+def test_suffix_reads_other_backends() raises:
+    """The same suffix reads through the plain HTTP, GCS and Azure backends,
+    all pointed at the local test server, and a local file: one request each
+    and no HEAD."""
+    var base = _http_base()
+    if base == "":
+        print("SKIP test_suffix_reads_other_backends: no server")
+        return
+    var io = FileIOResolver()
+    io.set(String("gcs.endpoint"), base)
+    io.set(String("azure.endpoint"), base)
+    for loc in [
+        base + "/files/digits.txt",
+        String("gs://files/digits.txt"),
+        String("az://files/digits.txt"),
+    ]:
+        var f = io.new_input(loc)
+        reset_pool_stats()
+        reset_batch_stats()
+        var tail = f.read_range(-7, 7)
+        assert_equal(String(StringSpan(unsafe_from_utf8=Span(tail))), "3456789")
+        if shim_abi() >= 4:
+            assert_equal(pool_stats()[0], 1, loc)
+        var all = f.read_range(-200_000, 200_000)
+        assert_equal(len(all), 100_000, loc)
+        var got = f.read_ranges([ByteRange(5, 3), ByteRange(-4, 4)])
+        assert_equal(String(StringSpan(unsafe_from_utf8=Span(got[0]))), "567")
+        assert_equal(String(StringSpan(unsafe_from_utf8=Span(got[1]))), "6789")
+    var www = getenv("OBJECTSTORE_TEST_WWW", "")
+    if www != "":
+        var lf = io.new_input(String("file://") + www + "/digits.txt")
+        var lt = lf.read_range(-7, 7)
+        assert_equal(String(StringSpan(unsafe_from_utf8=Span(lt))), "3456789")
+        assert_equal(len(lf.read_range(-200_000, 200_000)), 100_000)
+
+
 def test_s3_read_all_many() raises:
     """Twelve small objects in one batch, in the order asked, and a missing
     one named in the error."""
@@ -2352,6 +2463,16 @@ def test_block_cache_config() raises:
     assert_true(cfg.is_immutable("s3://b/t/data/00000-0.parquet"))
     assert_true(cfg.is_immutable("s3://b/t/metadata/snap-1.avro"))
     assert_true(not cfg.is_immutable("s3://b/t/metadata/version-hint.text"))
+    assert_equal(cfg.min_free_bytes, 0)
+    assert_equal(cfg.version_max_age_ms, 0)
+    props["block-cache.min-free-bytes"] = "5G"
+    props["block-cache.version-max-age-ms"] = "250"
+    cfg = BlockCacheConfig.from_properties(props).value().copy()
+    assert_equal(cfg.min_free_bytes, 5 * 1024 * 1024 * 1024)
+    assert_equal(cfg.version_max_age_ms, 250)
+    props["block-cache.version-max-age-ms"] = "-1"
+    with assert_raises(contains="must not be negative"):
+        _ = BlockCacheConfig.from_properties(props)
     # The cache is off by default: a resolver without the property has none.
     assert_true(not FileIOResolver().block_cache())
 
@@ -2706,6 +2827,339 @@ def test_resolver_block_cache_skips_local_and_version_hint() raises:
     assert_true(not h._cache)
     var d = io.new_input("https://example.invalid/t/data/x.parquet")
     assert_true(Bool(d._cache))
+
+
+def _requests() raises -> Int:
+    """Requests sent since the counters were reset, single and batched."""
+    return pool_stats()[0] + batch_stats()[0]
+
+
+def _reset_requests() raises:
+    reset_pool_stats()
+    reset_batch_stats()
+
+
+def test_block_cache_has_blocks() raises:
+    """Which blocks of an object are on disk, whatever their version, is
+    known without the version, also after a restart; block files named the
+    old way are deleted when the directory is opened."""
+    var cfg = BlockCacheConfig(_cache_dir("has-blocks"))
+    cfg.block_size = 1024
+    var cache = BlockCache.open_detached(cfg)
+    var data = _pattern(10_000, 9)
+    var log = _SourceLog()
+    var src = _CountingSource(data.copy(), Int(Pointer(to=log)))
+    _ = cache.read_ranges(src, "mem://h", "v1", len(data), [ByteRange(0, 3000)])
+    assert_true(cache.has_blocks("mem://h", [ByteRange(2500, 10)]))
+    assert_true(not cache.has_blocks("mem://h", [ByteRange(5000, 10)]))
+    assert_true(not cache.has_blocks("mem://other", [ByteRange(0, 10)]))
+    # A suffix range of unknown length could be anywhere.
+    assert_true(cache.has_blocks("mem://h", [ByteRange(-10, 10)]))
+    assert_true(not cache.has_blocks("mem://h", [ByteRange(-10, 10)], 10_000))
+    # Another version of the same blocks still counts.
+    _ = cache.read_ranges(src, "mem://h", "v2", len(data), [ByteRange(0, 10)])
+    # An unknown version stores nothing unless the source vouches for one;
+    # a plain BlockSource does not.
+    var blocks = cache.stats().blocks
+    var got = cache.read_ranges(src, "mem://h", "", -1, [ByteRange(6000, 100)])
+    _check_range(got[0], data, 6000, 100)
+    assert_equal(cache.stats().blocks, blocks)
+
+    # A file named the way the cache did before the object hash led it.
+    var old = (
+        cfg.directory + "/ab/" + "01234567890123456789012345678901234567-3.blk"
+    )
+    LocalOutputFile(old).overwrite(Span(_pattern(100, 1)))
+    var after = BlockCache.open_detached(cfg)
+    assert_true(not path_exists(old))
+    assert_equal(after.stats().blocks, blocks)
+    assert_true(after.has_blocks("mem://h", [ByteRange(2500, 10)]))
+    assert_true(not after.has_blocks("mem://h", [ByteRange(5000, 10)]))
+    var name = after.block_name("mem://h", "v1", 2)
+    assert_true(
+        name.startswith(cache.block_name("mem://h", "v9", 7)[byte=0:33])
+    )
+    # `src` points at `log`: keep it alive until the last read.
+    _ = log.calls
+
+
+def test_free_bytes_matches_statvfs() raises:
+    """`free_bytes` reads `struct statvfs` at offsets chosen per platform; a
+    wrong layout reads some other field. Python's `os.statvfs` is the
+    reference, within 1% or 64 MiB, since other processes write too."""
+    var dir = _scratch()
+    var mine = free_bytes(dir)
+    var out = run(
+        "python -c 'import os, sys; s = os.statvfs(sys.argv[1]);"
+        " print(s.f_bavail * s.f_frsize)' "
+        + dir
+    )
+    var theirs = Int(String(out.strip()))
+    var tolerance = max(64 * 1024 * 1024, theirs // 100)
+    assert_true(theirs > 0, "python says " + out)
+    assert_true(
+        abs(mine - theirs) <= tolerance,
+        String("free_bytes ", mine, " but os.statvfs ", theirs),
+    )
+
+
+def test_block_cache_free_space_floor() raises:
+    """Below the floor nothing is stored, and blocks are evicted until the
+    filesystem would have the floor free again."""
+    assert_equal(_floor_budget(100, 50, 0), 100)
+    assert_equal(_floor_budget(100, 500, 400), 100)
+    assert_equal(_floor_budget(100, 350, 400), 50)
+    assert_equal(_floor_budget(100, 10, 400), 0)
+
+    var B = 1024 * 1024
+    var cfg = BlockCacheConfig(_cache_dir("floor"))
+    cfg.block_size = B
+    var data = _pattern(8 * B, 10)
+    var log = _SourceLog()
+    var src = _CountingSource(data.copy(), Int(Pointer(to=log)))
+    var all: List[ByteRange] = [ByteRange(0, 8 * B)]
+    var cache = BlockCache.open(cfg)
+    _ = cache.read_ranges(src, "mem://f", "v", len(data), all)
+    assert_equal(cache.stats().blocks, 8)
+
+    # 3.5 blocks short of the floor: four blocks go (one either way for
+    # what other processes write meanwhile).
+    cfg.min_free_bytes = free_bytes(cfg.directory) + 7 * B // 2
+    cache = BlockCache.open(cfg)
+    var left = cache.stats().blocks
+    assert_true(left >= 3 and left <= 5, String(left, " blocks left"))
+
+    # Far below it: everything goes, and a read stores nothing.
+    cfg.min_free_bytes = free_bytes(cfg.directory) + 1024 * 1024 * B
+    cache = BlockCache.open(cfg)
+    assert_equal(cache.stats().blocks, 0)
+    var calls = log.calls
+    var got = cache.read_ranges(src, "mem://f", "v", len(data), all)
+    assert_true(got[0] == data)
+    assert_equal(cache.stats().blocks, 0)
+    _ = cache.read_ranges(src, "mem://f", "v", len(data), all)
+    assert_equal(log.calls, calls + 2)
+
+    # Off again: stored as before.
+    cfg.min_free_bytes = 0
+    cache = BlockCache.open(cfg)
+    _ = cache.read_ranges(src, "mem://f", "v", len(data), all)
+    assert_equal(cache.stats().blocks, 8)
+    cache.clear()
+    _ = log.calls
+
+
+def test_s3_block_cache_overwrite_race() raises:
+    """The object is overwritten after the HEAD that gave the cache its
+    ETag: the GETs carry `If-Match`, MinIO answers 412, and nothing is
+    stored under the old ETag."""
+    if _s3_endpoint() == "":
+        print("SKIP test_s3_block_cache_overwrite_race: no S3 server")
+        return
+    var plain = _minio_io()
+    var io = _minio_cached_io(_cache_dir("s3-race"))
+    var cache = io.block_cache().value().copy()
+    var n = 1024 * 1024 + 1000
+    var data1 = _pattern(n, 21)
+    var data2 = _pattern(n, 22)
+    var loc = String("s3://") + _s3_bucket() + "/block-cache/race.bin"
+    plain.write(loc, Span(data1))
+    var f = io.new_input(loc)
+    var raw = f._uncached()
+    var v1 = f._head_version()[0]
+    assert_true(v1.startswith("etag:"), v1)
+    plain.write(loc, Span(data2))
+
+    var seen = String("")
+    _reset_requests()
+    with assert_raises(contains=OBJECT_CHANGED):
+        _ = raw.read_versioned([ByteRange(0, 1000)], v1, seen)
+    assert_equal(_requests(), 1)
+    var blocks = cache.stats().blocks
+    with assert_raises(contains=OBJECT_CHANGED):
+        _ = cache.read_ranges(raw, loc, v1, n, [ByteRange(0, 600_000)])
+    assert_equal(cache.stats().blocks, blocks)
+    assert_true(not cache.has_blocks(loc, [ByteRange(0, 600_000)]))
+
+    # The current version reads and is stored.
+    var v2 = f._head_version()[0]
+    assert_true(v2 != v1)
+    var got = raw.read_versioned([ByteRange(0, 1000)], v2, seen)
+    assert_equal(seen, v2)
+    _check_range(got[0], data2, 0, 1000)
+    plain.delete(loc)
+
+
+def test_s3_block_cache_version_from_get() raises:
+    """With nothing cached for a read's blocks, the GET's ETag keys them and
+    no HEAD is sent; a later read HEADs, hits, and sees overwrites."""
+    if _s3_endpoint() == "":
+        print("SKIP test_s3_block_cache_version_from_get: no S3 server")
+        return
+    var plain = _minio_io()
+    var io = _minio_cached_io(_cache_dir("s3-get-first"))
+    var cache = io.block_cache().value().copy()
+    cache.reset_stats()
+    var n = 3 * 1024 * 1024 + 12345
+    var data1 = _pattern(n, 31)
+    var loc = String("s3://") + _s3_bucket() + "/block-cache/get-first.bin"
+    plain.write(loc, Span(data1))
+    var want: List[ByteRange] = [ByteRange(0, 1000), ByteRange(600_000, 1000)]
+
+    # Cold: one GET (both runs coalesce), no HEAD.
+    _reset_requests()
+    var a = io.new_input(loc).read_ranges(want)
+    _check_range(a[0], data1, 0, 1000)
+    _check_range(a[1], data1, 600_000, 1000)
+    assert_equal(_requests(), 1)
+    assert_equal(cache.stats().blocks, 2)
+
+    # Warm: a HEAD, whose ETag finds the blocks the GET stored.
+    _reset_requests()
+    var misses = cache.stats().misses
+    var b = io.new_input(loc).read_ranges(want)
+    assert_true(b[0] == a[0] and b[1] == a[1])
+    assert_equal(_requests(), 1)
+    assert_equal(cache.stats().misses, misses)
+
+    # Overwritten: the HEAD sees it and the GET fetches it.
+    var data2 = _pattern(n, 32)
+    plain.write(loc, Span(data2))
+    _reset_requests()
+    var c = io.new_input(loc).read_ranges(want)
+    _check_range(c[0], data2, 0, 1000)
+    _check_range(c[1], data2, 600_000, 1000)
+    assert_equal(_requests(), 2)
+
+    # Overwritten again, then blocks never read before: their GET alone
+    # says which version they are, and the old blocks are not used.
+    var data3 = _pattern(n, 33)
+    plain.write(loc, Span(data3))
+    _reset_requests()
+    var d = io.new_input(loc).read_range(2_500_000, 1000)
+    _check_range(d, data3, 2_500_000, 1000)
+    assert_equal(_requests(), 1)
+    var e = io.new_input(loc).read_ranges(want)
+    _check_range(e[0], data3, 0, 1000)
+    _check_range(e[1], data3, 600_000, 1000)
+    assert_true(io.read_all(loc) == data3)
+
+    # Past the end, with nothing cached: the GET's 416 falls back to a HEAD,
+    # and the read is empty, as it is with the length known.
+    var past = io.new_input(loc).read_range(n + 600_000, 100)
+    assert_equal(len(past), 0)
+    plain.delete(loc)
+
+
+def test_s3_block_cache_version_max_age() raises:
+    """`block-cache.version-max-age-ms`: within the window a cached read
+    sends nothing; blocks on disk are served as of the version learned, and
+    blocks fetched are checked against it, so an overwrite in the window is
+    seen as soon as a read needs the store. After the window, a HEAD."""
+    if _s3_endpoint() == "":
+        print("SKIP test_s3_block_cache_version_max_age: no S3 server")
+        return
+    var plain = _minio_io()
+    var io = _minio_cached_io(_cache_dir("s3-max-age"))
+    io.set(String("block-cache.version-max-age-ms"), String("600000"))
+    var cache = io.block_cache().value().copy()
+    var n = 2 * 1024 * 1024
+    var data1 = _pattern(n, 41)
+    var loc = String("s3://") + _s3_bucket() + "/block-cache/max-age.bin"
+    plain.write(loc, Span(data1))
+    var r1: List[ByteRange] = [ByteRange(10, 1000)]
+    var r2: List[ByteRange] = [ByteRange(1_800_000, 1000)]
+
+    _reset_requests()
+    _check_range(io.new_input(loc).read_ranges(r1)[0], data1, 10, 1000)
+    assert_equal(_requests(), 1)
+    _reset_requests()
+    _check_range(io.new_input(loc).read_ranges(r1)[0], data1, 10, 1000)
+    assert_equal(_requests(), 0)
+
+    var data2 = _pattern(n, 42)
+    plain.write(loc, Span(data2))
+    # On disk and in the window: the version learned, no request.
+    _reset_requests()
+    _check_range(io.new_input(loc).read_ranges(r1)[0], data1, 10, 1000)
+    assert_equal(_requests(), 0)
+    # Not on disk: the GET's If-Match fails (412), a HEAD learns the new
+    # ETag, and the GET is sent again. Nothing went in under the old one.
+    _reset_requests()
+    var blocks = cache.stats().blocks
+    _check_range(io.new_input(loc).read_ranges(r2)[0], data2, 1_800_000, 1000)
+    assert_equal(_requests(), 3)
+    assert_equal(cache.stats().blocks, blocks + 1)
+    # The new version is the one learned now.
+    _reset_requests()
+    _check_range(io.new_input(loc).read_ranges(r1)[0], data2, 10, 1000)
+    assert_equal(_requests(), 1)
+    _reset_requests()
+    _check_range(io.new_input(loc).read_ranges(r1)[0], data2, 10, 1000)
+    assert_equal(_requests(), 0)
+
+    # A short window: past it, the HEAD is back.
+    var short = _minio_cached_io(_cache_dir("s3-max-age-short"))
+    short.set(String("block-cache.version-max-age-ms"), String("200"))
+    _ = short.new_input(loc).read_ranges(r1)
+    _reset_requests()
+    _ = short.new_input(loc).read_ranges(r1)
+    assert_equal(_requests(), 0)
+    sleep(0.4)
+    _reset_requests()
+    _check_range(short.new_input(loc).read_ranges(r1)[0], data2, 10, 1000)
+    assert_equal(_requests(), 1)
+    plain.delete(loc)
+
+
+def test_http_block_cache_versions() raises:
+    """Over plain HTTP, against the test server: a strong ETag sent back as
+    `If-Match` (412 when it fails), a server that ignores `If-Match` (the
+    ETag on the answer is compared), and one with only Last-Modified (the
+    date is compared). Each time the file changes after its version was
+    learned, the read must return the new bytes, with a HEAD and one GET
+    after the GET that found the change."""
+    var base = _http_base()
+    var www = getenv("OBJECTSTORE_TEST_WWW", "")
+    if base == "" or www == "":
+        print("SKIP test_http_block_cache_versions: no server")
+        return
+    var k = 0
+    for route in ["/etag/", "/etag-ignore/", "/lm/"]:
+        k += 1
+        var name = String("cache-versions-", k, ".bin")
+        var path = www + "/" + name
+        var url = base + String(route) + name
+        if String(route) == "/etag-ignore/":
+            url = base + "/etag/" + name + "?ignore-if-match=1"
+        var io = FileIOResolver()
+        io.set(String("block-cache.directory"), _cache_dir("http-" + name))
+        io.set(String("block-cache.block-size"), String("1K"))
+        io.set(String("block-cache.version-max-age-ms"), String("600000"))
+        var data1 = _pattern(5000, 50 + k)
+        LocalOutputFile(path).overwrite(Span(data1))
+
+        _reset_requests()
+        var a = io.new_input(url).read_range(0, 1500)
+        _check_range(a, data1, 0, 1500)
+        assert_equal(_requests(), 1, url)
+        assert_equal(io.block_cache().value().stats().blocks, 2, url)
+        _reset_requests()
+        _ = io.new_input(url).read_range(0, 1500)
+        assert_equal(_requests(), 0, url)
+
+        if String(route) == "/lm/":
+            # Last-Modified counts whole seconds.
+            sleep(1.1)
+        var data2 = _pattern(5000, 60 + k)
+        LocalOutputFile(path).overwrite(Span(data2))
+        _reset_requests()
+        var b = io.new_input(url).read_range(3000, 1500)
+        _check_range(b, data2, 3000, 1500)
+        assert_equal(_requests(), 3, url)
+        var c = io.new_input(url).read_range(0, 1500)
+        _check_range(c, data2, 0, 1500)
+        local_delete(path)
 
 
 def main() raises:
