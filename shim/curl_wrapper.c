@@ -12,7 +12,8 @@
  * variadic, and while Mojo 1.0's `external_call` can express variadics via
  * `num_fixed_args`, an `OwnedDLHandle`-dlopened symbol cannot. Everything here
  * is therefore a fixed-arity, ABI-hygienic function. Buffers that cross the
- * boundary are malloc'd here and freed here (os_http_result_free).
+ * boundary are malloc'd here and freed here (os_http_result_free), except a
+ * caller's body buffer (the *_into entry points), which is only written.
  *
  * Connection reuse: a request used to create and destroy a curl easy handle,
  * so every request paid a fresh TCP (and TLS) handshake — ~2.9 ms on loopback,
@@ -80,15 +81,30 @@ static void buf_init(os_buf *b) {
     b->oom = 0;
 }
 
+/*
+ * Moves the contents to a new block of `cap` bytes. Not realloc: on macOS a
+ * body grown by repeated realloc past a few MB leaves its freed blocks
+ * resident ("Malloc Large (empty)" in vmmap) for as long as requests keep
+ * coming, so a loop of 32 MB reads grew by about 32 MB a request
+ * (objectstore#46). malloc, copy and free does not, and costs the same copy.
+ */
+static int buf_reserve(os_buf *b, size_t cap) {
+    if (cap <= b->cap) return 1;
+    unsigned char *p = (unsigned char *)malloc(cap);
+    if (!p) return 0;
+    if (b->len) memcpy(p, b->data, b->len);
+    free(b->data);
+    b->data = p;
+    b->cap = cap;
+    return 1;
+}
+
 static int buf_append(os_buf *b, const void *src, size_t n) {
     if (b->oom) return 0;
     if (b->len + n + 1 > b->cap) {
         size_t cap = b->cap ? b->cap : 4096;
         while (cap < b->len + n + 1) cap *= 2;
-        unsigned char *p = (unsigned char *)realloc(b->data, cap);
-        if (!p) { b->oom = 1; return 0; }
-        b->data = p;
-        b->cap = cap;
+        if (!buf_reserve(b, cap)) { b->oom = 1; return 0; }
     }
     memcpy(b->data + b->len, src, n);
     b->len += n;
@@ -113,14 +129,34 @@ typedef struct {
     os_buf body;
     os_buf headers;       /* raw response header block(s), CRLF separated */
     char err[CURL_ERROR_SIZE + 64];
+    /*
+     * The caller's buffer (ABI 6), if it gave one: the body is written there
+     * while it fits, so it is received once, into memory the caller already
+     * owns. A body that outgrows it moves to `body` and stays there.
+     */
+    unsigned char *dst;
+    size_t dst_cap;
+    size_t dst_len;
+    int in_dst;           /* the body is in dst (and not in body) */
+    CURL *easy;           /* to read Content-Length when sizing `body` */
 } os_http_result;
 
 long os_http_result_rc(const os_http_result *r) { return r ? (long)r->rc : -1; }
 long os_http_result_status(const os_http_result *r) { return r ? r->status : 0; }
 const unsigned char *os_http_result_body(const os_http_result *r) {
+    if (r && r->in_dst) return r->dst;
     return (r && r->body.data) ? r->body.data : (const unsigned char *)"";
 }
-size_t os_http_result_body_len(const os_http_result *r) { return r ? r->body.len : 0; }
+size_t os_http_result_body_len(const os_http_result *r) {
+    if (!r) return 0;
+    return r->in_dst ? r->dst_len : r->body.len;
+}
+/* Bytes written into the caller's buffer, or -1 if the body is not there
+   (none was given, or the body outgrew it): then read it with
+   os_http_result_body. */
+long long os_http_result_dst_len(const os_http_result *r) {
+    return (r && r->in_dst) ? (long long)r->dst_len : -1;
+}
 const char *os_http_result_headers(const os_http_result *r) {
     return (r && r->headers.data) ? (const char *)r->headers.data : "";
 }
@@ -132,6 +168,56 @@ void os_http_result_free(os_http_result *r) {
     free(r->body.data);
     free(r->headers.data);
     free(r);
+}
+
+/* Content-Length of the response being received, or -1 if unknown. */
+static curl_off_t content_length(CURL *h) {
+    curl_off_t n = -1;
+    if (!h || curl_easy_getinfo(h, CURLINFO_CONTENT_LENGTH_DOWNLOAD_T, &n) !=
+                  CURLE_OK)
+        return -1;
+    return n;
+}
+
+/*
+ * The body's write callback. Into the caller's buffer while it fits; else
+ * into `r->body`, sized once from Content-Length when the server sent one,
+ * so a body of known length is never grown piece by piece. A reservation
+ * that fails is not an error: the buffer then grows as before.
+ */
+static size_t body_cb(char *ptr, size_t size, size_t nmemb, void *userdata) {
+    os_http_result *r = (os_http_result *)userdata;
+    size_t n = size * nmemb;
+    if (r->in_dst) {
+        if (r->dst_len + n <= r->dst_cap) {
+            memcpy(r->dst + r->dst_len, ptr, n);
+            r->dst_len += n;
+            return n;
+        }
+        /* Outgrown (a server that ignored the Range, say): move what is
+           there to our own buffer and continue there. */
+        curl_off_t cl = content_length(r->easy);
+        size_t want = r->dst_len + n + 1;
+        if (cl > 0 && (size_t)cl + 1 > want) want = (size_t)cl + 1;
+        (void)buf_reserve(&r->body, want);
+        r->in_dst = 0;
+        if (!buf_append(&r->body, r->dst, r->dst_len)) return 0;
+    } else if (r->body.len == 0) {
+        curl_off_t cl = content_length(r->easy);
+        if (cl > 0) (void)buf_reserve(&r->body, (size_t)cl + 1);
+    }
+    if (!buf_append(&r->body, ptr, n)) return 0;
+    return n;
+}
+
+/* Points `r` at the caller's buffer, if any, before a request starts. */
+static void result_use_dst(os_http_result *r, CURL *h, void *dst,
+                           size_t dst_cap) {
+    r->easy = h;
+    r->dst = (unsigned char *)dst;
+    r->dst_cap = dst ? dst_cap : 0;
+    r->dst_len = 0;
+    r->in_dst = dst != NULL;
 }
 
 /* ------------------------------------------------------------------------ */
@@ -372,17 +458,19 @@ static int blob_has_header(const char *blob, const char *name) {
  *
  * Returns a malloc'd result the caller must pass to os_http_result_free.
  */
-os_http_result *os_http_request_ex(os_http_client *client,
-                                   const char *method,
-                                   const char *url,
-                                   const char *headers_blob,
-                                   const void *body,
-                                   size_t body_len,
-                                   long long range_start,
-                                   long long range_end,
-                                   long timeout_ms,
-                                   int follow_redirects,
-                                   int verify_tls) {
+static os_http_result *request_impl(os_http_client *client,
+                                    const char *method,
+                                    const char *url,
+                                    const char *headers_blob,
+                                    const void *body,
+                                    size_t body_len,
+                                    long long range_start,
+                                    long long range_end,
+                                    long timeout_ms,
+                                    int follow_redirects,
+                                    int verify_tls,
+                                    void *dst,
+                                    size_t dst_cap) {
     os_http_result *r = (os_http_result *)calloc(1, sizeof(os_http_result));
     if (!r) return NULL;
     buf_init(&r->body);
@@ -411,8 +499,9 @@ os_http_result *os_http_request_ex(os_http_client *client,
 
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, errbuf);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, (void *)&r->body);
+    result_use_dst(r, h, dst, dst_cap);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, body_cb);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, (void *)r);
     curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, write_cb);
     curl_easy_setopt(h, CURLOPT_HEADERDATA, (void *)&r->headers);
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
@@ -532,7 +621,48 @@ os_http_result *os_http_request_ex(os_http_client *client,
     curl_easy_setopt(h, CURLOPT_HEADERDATA, (void *)NULL);
     curl_easy_setopt(h, CURLOPT_HTTPHEADER, (void *)NULL);
     if (hdrs) curl_slist_free_all(hdrs);
+    r->easy = NULL;
     return r;
+}
+
+os_http_result *os_http_request_ex(os_http_client *client,
+                                   const char *method,
+                                   const char *url,
+                                   const char *headers_blob,
+                                   const void *body,
+                                   size_t body_len,
+                                   long long range_start,
+                                   long long range_end,
+                                   long timeout_ms,
+                                   int follow_redirects,
+                                   int verify_tls) {
+    return request_impl(client, method, url, headers_blob, body, body_len,
+                        range_start, range_end, timeout_ms, follow_redirects,
+                        verify_tls, NULL, 0);
+}
+
+/*
+ * os_http_request_ex, receiving the body into the caller's `dst` (`dst_cap`
+ * bytes) while it fits: see os_http_result_dst_len. `dst` must stay valid
+ * until this returns; nothing keeps it after. NULL `client` is this thread's
+ * default client.
+ */
+os_http_result *os_http_request_into(os_http_client *client,
+                                     const char *method,
+                                     const char *url,
+                                     const char *headers_blob,
+                                     const void *body,
+                                     size_t body_len,
+                                     long long range_start,
+                                     long long range_end,
+                                     long timeout_ms,
+                                     int follow_redirects,
+                                     int verify_tls,
+                                     void *dst,
+                                     size_t dst_cap) {
+    return request_impl(client, method, url, headers_blob, body, body_len,
+                        range_start, range_end, timeout_ms, follow_redirects,
+                        verify_tls, dst, dst_cap);
 }
 
 /*
@@ -789,6 +919,7 @@ os_http_batch *os_http_batch_new(void) {
 }
 
 static void batch_item_clear(os_batch_item *it, CURLM *multi) {
+    if (it->r) it->r->easy = NULL;
     if (it->easy) {
         if (multi) curl_multi_remove_handle(multi, it->easy);
         curl_easy_cleanup(it->easy);
@@ -806,15 +937,17 @@ static void batch_item_clear(os_batch_item *it, CURLM *multi) {
  * so a range of known length is received without reallocating. Returns the
  * request's index in the batch, or -1 if it could not be set up.
  */
-long os_http_batch_add(os_http_batch *b,
-                       const char *method,
-                       const char *url,
-                       const char *headers_blob,
-                       long long range_start,
-                       long long range_end,
-                       long long expect_len,
-                       long timeout_ms,
-                       int verify_tls) {
+static long batch_add_impl(os_http_batch *b,
+                           const char *method,
+                           const char *url,
+                           const char *headers_blob,
+                           long long range_start,
+                           long long range_end,
+                           long long expect_len,
+                           long timeout_ms,
+                           int verify_tls,
+                           void *dst,
+                           size_t dst_cap) {
     if (!b) return -1;
     if (b->n == b->cap) {
         size_t cap = b->cap ? b->cap * 2 : 16;
@@ -833,7 +966,7 @@ long os_http_batch_add(os_http_batch *b,
     }
     buf_init(&it->r->body);
     buf_init(&it->r->headers);
-    if (expect_len > 0) {
+    if (expect_len > 0 && !dst) {
         it->r->body.data = (unsigned char *)malloc((size_t)expect_len + 1);
         if (it->r->body.data) it->r->body.cap = (size_t)expect_len + 1;
     }
@@ -844,10 +977,11 @@ long os_http_batch_add(os_http_batch *b,
         return -1;
     }
     CURL *h = it->easy;
+    result_use_dst(it->r, h, dst, dst_cap);
     curl_easy_setopt(h, CURLOPT_URL, url);
     curl_easy_setopt(h, CURLOPT_ERRORBUFFER, it->errbuf);
-    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, write_cb);
-    curl_easy_setopt(h, CURLOPT_WRITEDATA, (void *)&it->r->body);
+    curl_easy_setopt(h, CURLOPT_WRITEFUNCTION, body_cb);
+    curl_easy_setopt(h, CURLOPT_WRITEDATA, (void *)it->r);
     curl_easy_setopt(h, CURLOPT_HEADERFUNCTION, write_cb);
     curl_easy_setopt(h, CURLOPT_HEADERDATA, (void *)&it->r->headers);
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
@@ -880,6 +1014,39 @@ long os_http_batch_add(os_http_batch *b,
     b->items[b->n] = it;
     b->n += 1;
     return (long)(b->n - 1);
+}
+
+long os_http_batch_add(os_http_batch *b,
+                       const char *method,
+                       const char *url,
+                       const char *headers_blob,
+                       long long range_start,
+                       long long range_end,
+                       long long expect_len,
+                       long timeout_ms,
+                       int verify_tls) {
+    return batch_add_impl(b, method, url, headers_blob, range_start,
+                          range_end, expect_len, timeout_ms, verify_tls, NULL,
+                          0);
+}
+
+/*
+ * os_http_batch_add, receiving the body into the caller's `dst` (`dst_cap`
+ * bytes) while it fits: see os_http_result_dst_len. `dst` must stay valid
+ * until the batch has run.
+ */
+long os_http_batch_add_into(os_http_batch *b,
+                            const char *method,
+                            const char *url,
+                            const char *headers_blob,
+                            long long range_start,
+                            long long range_end,
+                            void *dst,
+                            size_t dst_cap,
+                            long timeout_ms,
+                            int verify_tls) {
+    return batch_add_impl(b, method, url, headers_blob, range_start,
+                          range_end, 0, timeout_ms, verify_tls, dst, dst_cap);
 }
 
 /*
@@ -995,6 +1162,8 @@ void os_http_batch_reset_stats(void) {
 /*
  * 1 = 0.1.x (one easy handle per request); 2 = pooled clients;
  * 3 = os_imds_credentials; 4 = batches (os_http_batch_*); 5 = safe to use
- * from several threads (a default client and multi handle per thread).
+ * from several threads (a default client and multi handle per thread);
+ * 6 = bodies received into the caller's buffer (os_http_request_into,
+ * os_http_batch_add_into, os_http_result_dst_len).
  */
-long os_http_shim_abi(void) { return 5; }
+long os_http_shim_abi(void) { return 6; }

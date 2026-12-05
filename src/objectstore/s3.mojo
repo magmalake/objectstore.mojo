@@ -588,7 +588,9 @@ struct S3Client(Copyable, Movable):
                 + " "
                 + s3_error_message(r)
             )
-        return r.body.copy()
+        var body = List[UInt8]()
+        swap(body, r.body)
+        return body^
 
     def get_suffix(
         self, bucket: String, key: String, n: Int

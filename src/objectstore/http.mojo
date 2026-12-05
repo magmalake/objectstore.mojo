@@ -305,12 +305,17 @@ def reset_pool_stats(pool: Int = SHARED_POOL) raises:
 def shim_abi() raises -> Int:
     """1 = a fresh curl handle per request (0.1.x); 2 = pooled connections;
     3 = `instance_credentials_blob`; 4 = batches (`request_many`); 5 = safe
-    from several threads. An installed backend provides all of these, so it
-    answers 5 without loading the shim."""
+    from several threads; 6 = bodies received into a buffer this side owns.
+    An installed backend provides 1 to 5, so it answers 5 without loading
+    the shim."""
     ref b = _backend()
     if b:
         return 5
     ref lib = _lib()
+    return _shim_abi(lib)
+
+
+def _shim_abi(imm lib: OwnedDLHandle) raises -> Int:
     var abi_fn = lib.get_function[c_long]("os_http_shim_abi")
     return Int(abi_fn())
 
@@ -654,7 +659,11 @@ def _do_request(
     timeout_ms: Int,
     follow_redirects: Bool,
     verify_tls: Bool,
+    expect_len: Int = 0,
 ) raises -> Response:
+    """One request on the shim. With `expect_len` > 0 (a range of known
+    length) and a shim of ABI 6, the body is received straight into the
+    `List` the `Response` returns, allocated once at that length."""
     var m = _cstr(method)
     var u = _cstr(url)
     var h = _cstr(headers)
@@ -662,8 +671,27 @@ def _do_request(
     var body_addr = 0
     if len(body) > 0:
         body_addr = Int(body.unsafe_ptr())
+    var into = expect_len > 0 and _shim_abi(lib) >= 6
+    var dst = List[UInt8](capacity=expect_len) if into else List[UInt8]()
     var res: Int
-    if pool == SHARED_POOL:
+    if into:
+        var into_fn = lib.get_function[Int]("os_http_request_into")
+        res = into_fn(
+            pool,
+            Int(m.unsafe_ptr()),
+            Int(u.unsafe_ptr()),
+            Int(h.unsafe_ptr()),
+            body_addr,
+            c_size_t(len(body)),
+            c_long_long(range_start),
+            c_long_long(range_end),
+            c_long(timeout_ms),
+            c_int(1) if follow_redirects else c_int(0),
+            c_int(1) if verify_tls else c_int(0),
+            Int(dst.unsafe_ptr()),
+            c_size_t(expect_len),
+        )
+    elif pool == SHARED_POOL:
         # The 0.1.x entry point, still exported and still meaning "the
         # process-wide client". Calling it rather than `_ex` for the default
         # case is what lets a consumer whose lock file pins an older
@@ -716,11 +744,26 @@ def _do_request(
         raise Error(
             "objectstore.http: " + method + " " + url + " failed: " + msg
         )
-    return _take_response(lib, res)
+    return _take_response(lib, res, into, dst^)
 
 
-def _take_response(imm lib: OwnedDLHandle, res: Int) raises -> Response:
-    """Copies a successful result out of the shim and frees it."""
+def _expect_len(method: String, range_start: Int, range_end: Int) -> Int:
+    """The body length a `GET` of `[range_start, range_end]` should get, or 0
+    when it isn't known."""
+    if method != "GET" or range_start < 0 or range_end < range_start:
+        return 0
+    return range_end - range_start + 1
+
+
+def _take_response(
+    imm lib: OwnedDLHandle,
+    res: Int,
+    into: Bool = False,
+    var dst: List[UInt8] = List[UInt8](),
+) raises -> Response:
+    """Takes a successful result out of the shim and frees it. With `into`,
+    the request was given `dst`: a body that fit there is returned in it,
+    with no copy; one that didn't is copied as before."""
     var status_fn = lib.get_function[c_long]("os_http_result_status")
     var body_fn = lib.get_function[Int]("os_http_result_body")
     var body_len_fn = lib.get_function[c_size_t]("os_http_result_body_len")
@@ -728,6 +771,13 @@ def _take_response(imm lib: OwnedDLHandle, res: Int) raises -> Response:
     var free_fn = lib.get_function[NoneType]("os_http_result_free")
     var status = Int(status_fn(res))
     var raw_headers = _read_cstring(Int(hdr_fn(res)))
+    if into:
+        var dst_len_fn = lib.get_function[c_long_long]("os_http_result_dst_len")
+        var got = Int(dst_len_fn(res))
+        if got >= 0:
+            _ = free_fn(res)
+            dst.resize(unsafe_uninit_length=got)
+            return Response(status, parse_headers(raw_headers), dst^)
     var n = Int(body_len_fn(res))
     var out = List[UInt8](capacity=n if n > 0 else 1)
     if n > 0:
@@ -783,31 +833,55 @@ def _run_batch(
     var batch_free_fn = lib.get_function[NoneType]("os_http_batch_free")
     var rc_fn = lib.get_function[c_long]("os_http_result_rc")
     var free_fn = lib.get_function[NoneType]("os_http_result_free")
+    var into = _shim_abi(lib) >= 6
     var b = new_fn()
     if b == 0:
         raise Error("objectstore.http: out of memory allocating a batch")
     # curl reads these strings when the batch runs, not when it's added:
-    # they live until then.
+    # they live until then. So do the bodies' buffers, which curl writes:
+    # moving a List into `bodies` does not move its bytes.
     var keep = List[List[UInt8]]()
+    var bodies = List[List[UInt8]](capacity=len(reqs))
     var index = List[Int]()
     for k in range(len(reqs)):
         ref r = reqs[k]
         var m = _cstr(r.method)
         var u = _cstr(r.url)
         var h = _cstr(header_blob(r.headers))
-        var i = Int(
-            add_fn(
-                b,
-                Int(m.unsafe_ptr()),
-                Int(u.unsafe_ptr()),
-                Int(h.unsafe_ptr()),
-                c_long_long(r.range_start),
-                c_long_long(r.range_end),
-                c_long_long(r.expect_len),
-                c_long(timeout_ms),
-                c_int(1) if verify_tls else c_int(0),
+        var i: Int
+        if into and r.expect_len > 0:
+            var dst = List[UInt8](capacity=r.expect_len)
+            var add_into_fn = lib.get_function[c_long]("os_http_batch_add_into")
+            i = Int(
+                add_into_fn(
+                    b,
+                    Int(m.unsafe_ptr()),
+                    Int(u.unsafe_ptr()),
+                    Int(h.unsafe_ptr()),
+                    c_long_long(r.range_start),
+                    c_long_long(r.range_end),
+                    Int(dst.unsafe_ptr()),
+                    c_size_t(r.expect_len),
+                    c_long(timeout_ms),
+                    c_int(1) if verify_tls else c_int(0),
+                )
             )
-        )
+            bodies.append(dst^)
+        else:
+            i = Int(
+                add_fn(
+                    b,
+                    Int(m.unsafe_ptr()),
+                    Int(u.unsafe_ptr()),
+                    Int(h.unsafe_ptr()),
+                    c_long_long(r.range_start),
+                    c_long_long(r.range_end),
+                    c_long_long(r.expect_len),
+                    c_long(timeout_ms),
+                    c_int(1) if verify_tls else c_int(0),
+                )
+            )
+            bodies.append(List[UInt8]())
         index.append(i)
         keep.append(m^)
         keep.append(u^)
@@ -826,7 +900,10 @@ def _run_batch(
             _ = free_fn(res)
             out.append(None)
         else:
-            out.append(_take_response(lib, res))
+            var dst = List[UInt8]()
+            swap(dst, bodies[k])
+            var given = into and reqs[k].expect_len > 0
+            out.append(_take_response(lib, res, given, dst^))
     _ = batch_free_fn(b)
     return out^
 
@@ -976,6 +1053,7 @@ struct HttpClient(Copyable, Movable):
             self.timeout_ms,
             self.follow_redirects,
             self.verify_tls,
+            _expect_len(method, range_start, range_end),
         )
 
     def request_many(

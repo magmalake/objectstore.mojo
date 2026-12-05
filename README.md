@@ -395,6 +395,14 @@ each signed for its own location: an Iceberg table's manifests, read for one
 plan. A shim older than ABI 4 has no batches, and both fall back to one
 request at a time.
 
+**A body is received once.** With shim ABI 6, a range's bytes go straight
+into the `List` the read returns, allocated at the range's length; a body of
+unknown length is buffered at its Content-Length. The shim never grows a body
+with `realloc`: on macOS, bodies grown that way stayed resident after they
+were freed, so reading 32 MB objects one at a time grew by about 32 MB a read
+(objectstore#46). `tests/run_tests.sh` checks the peak stays flat over a loop
+of reads against MinIO.
+
 ## Block cache
 
 Off by default. With `block-cache.directory` set on a `FileIOResolver`, every

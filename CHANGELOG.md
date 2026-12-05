@@ -18,6 +18,8 @@
 
 - An uncached S3 suffix read (negative offset) returned the whole object;
   it now sends `Range: bytes=-N`.
+- Reads over libcurl no longer keep freed response bodies resident on macOS
+  (objectstore#46); a range is received once into its own buffer (shim ABI 6).
 
 ## 0.4.2 - 2026-11-04
 
