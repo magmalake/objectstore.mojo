@@ -6,11 +6,18 @@ Modules: `http` (a libcurl-backed client, because no Mojo HTTP package
 resolves from conda), `crypto` (SHA-256/HMAC, because nothing provides them
 and SigV4 is made of them), `sigv4`, `path` (URI handling), `fileio` (the
 `InputFile`/`OutputFile`/`FileIO` traits and the scheme resolver), `local`,
-`ranges` (coalescing many byte ranges into few requests), `httpio`, `s3`, and
+`ranges` (coalescing many byte ranges into few requests), `blockcache` (a
+local-disk cache of remote reads, off by default), `httpio`, `s3`, and
 — over SAS/bearer URLs only — `gcs` and `azure`.
 """
 
 from .azure import AzureClient, AzureConfig, parse_azure_uri
+from .blockcache import (
+    BlockCache,
+    BlockCacheConfig,
+    BlockCacheStats,
+    BlockSource,
+)
 from .crypto import (
     Sha256,
     from_hex,

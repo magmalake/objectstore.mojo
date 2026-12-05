@@ -114,6 +114,7 @@ is an error.
 | `sigv4.mojo` | AWS Signature V4: canonical request, string to sign, signing key, header and query flavours |
 | `ranges.mojo` | `ByteRange` and the plan that coalesces many nearby ranges into few requests |
 | `path.mojo` | URI parsing (`scheme://bucket/key`, `file:///…`, bare paths), `join`, `parent`, `basename`, RFC 3986 encoding |
+| `blockcache.mojo` | `BlockCache`: a local-disk cache of fixed-size blocks of remote objects, off by default |
 | `fileio.mojo` | the `InputFile` / `OutputFile` / `FileIO` traits, `AnyInputFile`/`AnyOutputFile`, and `FileIOResolver` |
 | `local.mojo` | the filesystem backend, with real `seek`-based range reads |
 | `httpio.mojo` | read-only `InputFile` over `http(s)://` — `HEAD` for length, `Range` for reads |
@@ -390,6 +391,53 @@ latency per request on loopback: 145 ms one by one, 43 ms at once.
 each signed for its own location: an Iceberg table's manifests, read for one
 plan. A shim older than ABI 4 has no batches, and both fall back to one
 request at a time.
+
+## Block cache
+
+Off by default. With `block-cache.directory` set on a `FileIOResolver`, every
+read of an S3, HTTP, GCS or Azure object goes through a cache of fixed-size
+blocks on local disk, so a second scan of the same files costs a disk read
+instead of a GET:
+
+```mojo
+var io = FileIOResolver(table_config)
+io.set("block-cache.directory", "/nvme/objectstore-cache")
+io.set("block-cache.max-bytes", "50G")
+io.set("block-cache.immutable-suffixes", ".parquet,.avro")
+var chunks = io.new_input(location).read_ranges(spans)
+print(io.block_cache().value().stats())  # hits, misses, evictions, bytes
+```
+
+| property | default | meaning |
+|---|---|---|
+| `block-cache.directory` | unset (off) | where the blocks live; a local disk, not a network volume |
+| `block-cache.max-bytes` | `1G` | byte budget; least recently used blocks are evicted past it |
+| `block-cache.block-size` | `1M` | sizes take `K`/`M`/`G`/`T` (binary) |
+| `block-cache.immutable-suffixes` | none | locations ending in one of these skip the ETag check |
+
+- A read is cut into blocks, each keyed by the object's URL, its version and
+  the block number. Blocks on disk are served from there; the missing ones are
+  fetched, **adjacent missing blocks as one range**, all of a read's ranges in
+  one batch, and stored.
+- The version is the ETag (else Last-Modified) from a `HEAD` before each
+  read, so an overwritten object **never serves old blocks**: it gets new
+  keys, and the old blocks age out. Iceberg data and manifest files are never
+  rewritten in place; listing their suffixes in
+  `block-cache.immutable-suffixes` skips the `HEAD`, and a second read of them
+  sends no request at all. An object with neither ETag nor Last-Modified is
+  not cached, and neither is `version-hint.text`, which Iceberg rewrites on
+  every commit. Local files are never cached.
+- Each block is one file (`<dir>/ab/<hash>-<n>.blk`) holding a SHA-256 of its
+  payload, written to a temporary name and renamed into place. The index is
+  **rebuilt from the directory** the first time a process opens it, and a
+  block whose checksum fails is deleted and fetched again.
+- One index per directory per process, shared by every resolver and thread;
+  its lock covers bookkeeping only, never a read or a fetch.
+  `BlockCache.stats()` counts hits, misses, evictions and corrupt blocks.
+
+Not yet: a free-space floor, coordination between processes sharing one
+directory (each enforces the budget over the blocks it knows), and LRU order
+across restarts (recovered blocks enter in the order they were written).
 
 ## GCS and Azure
 

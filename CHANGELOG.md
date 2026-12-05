@@ -1,5 +1,10 @@
 # Changelog
 
+## Unreleased
+
+- A local-disk block cache for remote reads, off by default: set
+  `block-cache.directory` (see the README).
+
 ## 0.4.2 - 2026-11-04
 
 The shim is objectstore-shim 0.2.1, so a project that mixes packages pinning

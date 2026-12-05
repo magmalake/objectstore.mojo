@@ -26,8 +26,9 @@ paths within one table.
 from std.collections import Dict
 
 from .azure import AzureClient, AzureConfig, parse_azure_uri
+from .blockcache import BlockCache, BlockCacheConfig, BlockSource
 from .gcs import GcsClient, GcsConfig, split_gcs_uri
-from .http import BatchRequest, Header, HttpClient
+from .http import BatchRequest, Header, HttpClient, Response
 from .httpio import HttpInputFile, HttpOutputFile
 from .local import LocalInputFile, LocalOutputFile, local_delete, local_list
 from .path import parse_uri
@@ -140,8 +141,14 @@ a URL plus headers — a bearer token for GCS, a SAS query string and
 open files themselves are `HttpInputFile`/`HttpOutputFile`."""
 
 
-struct AnyInputFile(Copyable, InputFile, Movable, RangeReader):
-    """An `InputFile` whose backend is chosen at runtime by URI scheme."""
+struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
+    """An `InputFile` whose backend is chosen at runtime by URI scheme.
+
+    With a `BlockCache` (remote backends only, see `objectstore.blockcache`),
+    `read_all`, `read_range` and `read_ranges` go through it: the object's
+    version is asked for with a `HEAD` (unless the file is `immutable`), and
+    only blocks not already on local disk are fetched.
+    """
 
     var backend: Int
     var uri: String
@@ -150,6 +157,9 @@ struct AnyInputFile(Copyable, InputFile, Movable, RangeReader):
     var _s3: S3Client
     var _bucket: String
     var _key: String
+    var _cache: Optional[BlockCache]
+    var _immutable: Bool
+    """Cached without an ETag check: the object is never rewritten."""
 
     def __init__(
         out self,
@@ -160,6 +170,8 @@ struct AnyInputFile(Copyable, InputFile, Movable, RangeReader):
         var s3: S3Client,
         var bucket: String,
         var key: String,
+        var cache: Optional[BlockCache] = None,
+        immutable: Bool = False,
     ):
         self.backend = backend
         self.uri = uri^
@@ -168,6 +180,62 @@ struct AnyInputFile(Copyable, InputFile, Movable, RangeReader):
         self._s3 = s3^
         self._bucket = bucket^
         self._key = key^
+        self._cache = cache^
+        self._immutable = immutable
+
+    def _cached(self) -> Bool:
+        return Bool(self._cache) and self.backend != BACKEND_LOCAL
+
+    def _uncached(self) -> AnyInputFile:
+        var raw = self.copy()
+        raw._cache = None
+        return raw^
+
+    def _version(self) raises -> Tuple[String, Int]:
+        """`(version, length)` for the cache key: the ETag (or else the
+        Last-Modified date) and Content-Length from a `HEAD`, with -1 for an
+        unknown length. An empty version means the object cannot be cached.
+        An immutable file skips the `HEAD`."""
+        if self._immutable:
+            return (String("immutable"), -1)
+        var r: Response
+        if self.backend == BACKEND_S3:
+            r = self._s3.head_object(self._bucket, self._key)
+        else:
+            r = self._http.client.head(
+                self._http.url, self._http.headers.copy()
+            )
+        if not r.ok():
+            raise Error(
+                "objectstore: HEAD " + self.uri + ": HTTP " + String(r.status)
+            )
+        var version = String("")
+        var etag = r.header("ETag")
+        if etag != "":
+            version = "etag:" + etag
+        else:
+            var lm = r.header("Last-Modified")
+            if lm != "":
+                version = "last-modified:" + lm
+        var cl = r.header("Content-Length")
+        return (version^, Int(cl) if cl != "" else -1)
+
+    def _read_cached(self, ranges: List[ByteRange]) raises -> List[List[UInt8]]:
+        var raw = self._uncached()
+        var v = self._version()
+        if v[0] == "":
+            return raw.read_ranges(ranges)
+        var length = v[1]
+        if length < 0:
+            length = self._cache.value().known_length(self.uri, v[0])
+        if length < 0:
+            for ref r in ranges:
+                if r.offset < 0:
+                    length = raw.length()
+                    break
+        return self._cache.value().read_ranges(
+            raw, self.uri, v[0], length, ranges
+        )
 
     def location(self) -> String:
         return self.uri
@@ -187,6 +255,22 @@ struct AnyInputFile(Copyable, InputFile, Movable, RangeReader):
         return self._s3.object_length(self._bucket, self._key)
 
     def read_all(self) raises -> List[UInt8]:
+        if self._cached():
+            var raw = self._uncached()
+            var v = self._version()
+            if v[0] == "":
+                return raw.read_all()
+            var length = v[1]
+            if length < 0:
+                length = self._cache.value().known_length(self.uri, v[0])
+            if length < 0:
+                length = raw.length()
+            var want = List[ByteRange]()
+            want.append(ByteRange(0, length))
+            var got = self._cache.value().read_ranges(
+                raw, self.uri, v[0], length, want
+            )
+            return got.pop()
         if self.backend == BACKEND_LOCAL:
             return self._local.read_all()
         if self.backend == BACKEND_HTTP:
@@ -194,6 +278,11 @@ struct AnyInputFile(Copyable, InputFile, Movable, RangeReader):
         return self._s3.get_object(self._bucket, self._key)
 
     def read_range(self, offset: Int, length: Int) raises -> List[UInt8]:
+        if self._cached() and length > 0:
+            var want = List[ByteRange]()
+            want.append(ByteRange(offset, length))
+            var got = self._read_cached(want)
+            return got.pop()
         if self.backend == BACKEND_LOCAL:
             return self._local.read_range(offset, length)
         if self.backend == BACKEND_HTTP:
@@ -206,7 +295,10 @@ struct AnyInputFile(Copyable, InputFile, Movable, RangeReader):
 
     def read_ranges(self, ranges: List[ByteRange]) raises -> List[List[UInt8]]:
         """One seek per range for local files. For HTTP and S3, nearby ranges
-        are coalesced and the groups fetched at once."""
+        are coalesced and the groups fetched at once. With a block cache,
+        only the blocks not on local disk are fetched."""
+        if self._cached():
+            return self._read_cached(ranges)
         if self.backend == BACKEND_LOCAL:
             var out = List[List[UInt8]]()
             for k in range(len(ranges)):
@@ -309,6 +401,9 @@ struct FileIOResolver(Copyable, Movable):
     1. the longest matching `storage-credentials` prefix,
     2. the resolver's own properties (an Iceberg table's `config`),
     3. `AWS_*` environment variables.
+
+    Remote reads go through a local-disk block cache when the resolver's
+    properties set `block-cache.directory` (see `objectstore.blockcache`).
 
     Location rewrites (`rebase`) are applied before any of that, because
     Iceberg metadata records absolute locations and a warehouse that has been
@@ -465,9 +560,34 @@ struct FileIOResolver(Copyable, Movable):
             return self.s3_config_for(location)
         return S3Config()
 
+    def block_cache_config(self) raises -> Optional[BlockCacheConfig]:
+        """The block cache the properties ask for, or `None` (the default:
+        the cache is off)."""
+        return BlockCacheConfig.from_properties(self.properties)
+
+    def block_cache(self) raises -> Optional[BlockCache]:
+        """The block cache remote reads go through, opening it (and
+        rebuilding its index from disk) on first use, or `None` when it is
+        off. Its `stats()` are the hit, miss and eviction counters."""
+        var cfg = self.block_cache_config()
+        if not cfg:
+            return None
+        return BlockCache.open(cfg.value())
+
     def new_input(self, location: String) raises -> AnyInputFile:
         var target = self.resolve(location)
         var backend = self.backend_for(location)
+        var cache = Optional[BlockCache](None)
+        var immutable = False
+        # Never cached: local files (already on disk) and Iceberg's
+        # `version-hint.text`, a pointer rewritten in place on every commit.
+        if backend != BACKEND_LOCAL and not target.endswith(
+            "version-hint.text"
+        ):
+            var cfg = self.block_cache_config()
+            if cfg:
+                cache = BlockCache.open(cfg.value())
+                immutable = cfg.value().is_immutable(target)
         var u = parse_uri(target)
         var bucket = String("")
         var key = String("")
@@ -490,6 +610,8 @@ struct FileIOResolver(Copyable, Movable):
             S3Client(self._s3_config_if(backend, location), self.http.copy()),
             bucket^,
             key^,
+            cache^,
+            immutable,
         )
 
     def new_output(self, location: String) raises -> AnyOutputFile:
@@ -621,16 +743,18 @@ struct FileIOResolver(Copyable, Movable):
     ) raises -> List[List[UInt8]]:
         """Several whole objects, in order. Those on S3 are fetched at once;
         the rest one by one. For many small files read together, such as an
-        Iceberg table's manifests."""
+        Iceberg table's manifests. With the block cache on, every file is read
+        one by one, through the cache."""
         var out = List[List[UInt8]](capacity=len(locations))
         var s3_at = List[Int]()
         var reqs = List[BatchRequest]()
         var what = List[String]()
         var client = Optional[S3Client](None)
+        var cached = Bool(self.block_cache_config())
         for k in range(len(locations)):
             var loc = locations[k]
             out.append(List[UInt8]())
-            if self.backend_for(loc) != BACKEND_S3:
+            if cached or self.backend_for(loc) != BACKEND_S3:
                 out[k] = self.read_all(loc)
                 continue
             var target = self.resolve(loc)
@@ -657,7 +781,8 @@ struct FileIOResolver(Copyable, Movable):
         Each file's ranges are coalesced as `read_ranges` does, and then every
         group of every file on S3 is fetched in one batch: reading several
         files' footers, or several files' column chunks, costs one round of
-        requests rather than one per file. Other backends read file by file.
+        requests rather than one per file. Other backends, and every file when
+        the block cache is on, read file by file.
         """
         if len(ranges) != len(locations):
             raise Error(
@@ -676,7 +801,7 @@ struct FileIOResolver(Copyable, Movable):
         for k in range(len(locations)):
             out.append(List[List[UInt8]]())
             var f = self.new_input(locations[k])
-            if f.backend != BACKEND_S3:
+            if f.backend != BACKEND_S3 or f._cached():
                 out[k] = f.read_ranges(ranges[k])
                 continue
             var plan = plan_ranges(ranges[k])
