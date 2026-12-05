@@ -26,9 +26,14 @@ paths within one table.
 from std.collections import Dict
 
 from .azure import AzureClient, AzureConfig, parse_azure_uri
-from .blockcache import BlockCache, BlockCacheConfig, BlockSource
+from .blockcache import (
+    BlockCache,
+    BlockCacheConfig,
+    BlockSource,
+    OBJECT_CHANGED,
+)
 from .gcs import GcsClient, GcsConfig, split_gcs_uri
-from .http import BatchRequest, Header, HttpClient, Response
+from .http import BatchRequest, Header, HttpClient, Response, suffix_body
 from .httpio import HttpInputFile, HttpOutputFile
 from .local import LocalInputFile, LocalOutputFile, local_delete, local_list
 from .path import parse_uri
@@ -36,10 +41,11 @@ from .ranges import (
     ByteRange,
     CoalescedPlan,
     RangeReader,
-    assemble,
+    assemble_parts,
+    is_suffix,
     plan_ranges,
 )
-from .s3 import S3Client, S3Config, split_s3_uri
+from .s3 import S3Client, S3Config, s3_error_message, split_s3_uri
 
 
 # ---------------------------------------------------------------------------
@@ -141,13 +147,47 @@ a URL plus headers — a bearer token for GCS, a SAS query string and
 open files themselves are `HttpInputFile`/`HttpOutputFile`."""
 
 
+def version_of(r: Response) -> String:
+    """An object's version as a response states it, the way the block cache
+    keys it: `etag:<ETag>`, else `last-modified:<date>`, else `""`."""
+    var etag = r.header("ETag")
+    if etag != "":
+        return "etag:" + etag
+    var lm = r.header("Last-Modified")
+    if lm != "":
+        return "last-modified:" + lm
+    return String("")
+
+
+def if_match(version: String) -> List[Header]:
+    """`If-Match` for a version that is a strong ETag. None for a weak one,
+    which `If-Match` never matches (RFC 9110 compares strongly), or for a
+    Last-Modified date: those are checked against the answer instead."""
+    var out = List[Header]()
+    if version.startswith("etag:"):
+        var etag = String(version.removeprefix("etag:"))
+        if not etag.startswith("W/"):
+            out.append(Header("If-Match", etag^))
+    return out^
+
+
+def _has_suffix(ranges: List[ByteRange]) -> Bool:
+    for ref r in ranges:
+        if r.offset < 0:
+            return True
+    return False
+
+
 struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
     """An `InputFile` whose backend is chosen at runtime by URI scheme.
 
     With a `BlockCache` (remote backends only, see `objectstore.blockcache`),
     `read_all`, `read_range` and `read_ranges` go through it: the object's
-    version is asked for with a `HEAD` (unless the file is `immutable`), and
-    only blocks not already on local disk are fetched.
+    version is asked for with a `HEAD` (unless the file is `immutable`, none
+    of the read's blocks is cached, or the version was learned within
+    `block-cache.version-max-age-ms`), only blocks not already on local disk
+    are fetched, and they are checked against that version before they are
+    stored (see `_read_cached`).
     """
 
     var backend: Int
@@ -191,13 +231,11 @@ struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
         raw._cache = None
         return raw^
 
-    def _version(self) raises -> Tuple[String, Int]:
-        """`(version, length)` for the cache key: the ETag (or else the
-        Last-Modified date) and Content-Length from a `HEAD`, with -1 for an
-        unknown length. An empty version means the object cannot be cached.
-        An immutable file skips the `HEAD`."""
-        if self._immutable:
-            return (String("immutable"), -1)
+    def _head_version(self) raises -> Tuple[String, Int]:
+        """`(version, length)` for the cache key, from a `HEAD`: the ETag (or
+        else the Last-Modified date) and Content-Length, with -1 for an
+        unknown length. An empty version means the object cannot be
+        cached."""
         var r: Response
         if self.backend == BACKEND_S3:
             r = self._s3.head_object(self._bucket, self._key)
@@ -209,33 +247,210 @@ struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
             raise Error(
                 "objectstore: HEAD " + self.uri + ": HTTP " + String(r.status)
             )
-        var version = String("")
-        var etag = r.header("ETag")
-        if etag != "":
-            version = "etag:" + etag
-        else:
-            var lm = r.header("Last-Modified")
-            if lm != "":
-                version = "last-modified:" + lm
         var cl = r.header("Content-Length")
-        return (version^, Int(cl) if cl != "" else -1)
+        return (version_of(r), Int(cl) if cl != "" else -1)
 
-    def _read_cached(self, ranges: List[ByteRange]) raises -> List[List[UInt8]]:
+    def _read_uncached(
+        self, ranges: List[ByteRange], whole: Bool
+    ) raises -> List[List[UInt8]]:
         var raw = self._uncached()
-        var v = self._version()
-        if v[0] == "":
-            return raw.read_ranges(ranges)
-        var length = v[1]
-        if length < 0:
-            length = self._cache.value().known_length(self.uri, v[0])
-        if length < 0:
-            for ref r in ranges:
-                if r.offset < 0:
+        if whole:
+            return [raw.read_all()]
+        return raw.read_ranges(ranges)
+
+    def _read_cached(
+        self, ranges: List[ByteRange], whole: Bool
+    ) raises -> List[List[UInt8]]:
+        """`ranges` (or, if `whole`, the whole object) through the cache.
+
+        The version comes from, in order: the immutable suffix (no request);
+        one learned within `version-max-age-ms` (no request); the `GET`s
+        themselves, when none of the blocks is cached (no `HEAD`); a `HEAD`.
+        Fetched blocks are checked against it (`read_versioned`); if the
+        object changed, its new version is read with a `HEAD` and the read
+        retried once, and a second change reads past the cache.
+        """
+        var raw = self._uncached()
+        var cache = self._cache.value().copy()
+        if self._immutable:
+            var length = cache.known_length(self.uri, "immutable")
+            if length < 0 and (whole or _has_suffix(ranges)):
+                length = raw.length()
+            var want = [ByteRange(0, length)] if whole else ranges.copy()
+            return cache.read_ranges(raw, self.uri, "immutable", length, want)
+        var version = String("")
+        var length = -1
+        var fresh = cache.fresh_version(self.uri)
+        if fresh:
+            version = fresh.value()[0]
+            length = fresh.value()[1]
+            if length < 0:
+                length = cache.known_length(self.uri, version)
+            if length < 0 and (whole or _has_suffix(ranges)):
+                version = ""
+        elif not whole and not cache.has_blocks(self.uri, ranges):
+            # Nothing to validate on disk: the GETs' own answers say which
+            # version the bytes are, and they are stored under that.
+            try:
+                return cache.read_ranges(raw, self.uri, "", -1, ranges)
+            except:
+                # A range past the end (416), versions that disagree, or a
+                # failure the HEAD below will report.
+                pass
+        for _ in range(2):
+            if version == "":
+                var v = self._head_version()
+                if v[0] == "":
+                    return self._read_uncached(ranges, whole)
+                version = v[0]
+                length = v[1]
+                cache.note_version(self.uri, version, length)
+                if length < 0:
+                    length = cache.known_length(self.uri, version)
+                if length < 0 and (whole or _has_suffix(ranges)):
                     length = raw.length()
-                    break
-        return self._cache.value().read_ranges(
-            raw, self.uri, v[0], length, ranges
-        )
+            var want = [ByteRange(0, length)] if whole else ranges.copy()
+            try:
+                return cache.read_ranges(raw, self.uri, version, length, want)
+            except e:
+                if String(e) != OBJECT_CHANGED:
+                    raise e^
+                cache.forget_version(self.uri)
+                version = ""
+        # Changed again between the second HEAD and its GETs: read it the
+        # way the cache being off would.
+        return self._read_uncached(ranges, whole)
+
+    def read_versioned(
+        self, ranges: List[ByteRange], version: String, mut seen: String
+    ) raises -> List[List[UInt8]]:
+        """The cache's fetch (`BlockSource.read_versioned`): the ranges with
+        `If-Match` when `version` is a strong ETag, and every answer's ETag or
+        Last-Modified compared with `version`. A 412 or a different version
+        raises `OBJECT_CHANGED`; an answer that states no version leaves
+        `seen` empty, so nothing is stored. An immutable file's version is a
+        promise, not an ETag, and is taken as it is."""
+        if self._immutable:
+            seen = version
+            return self.read_ranges(ranges)
+        var answers = List[Response]()
+        var bufs = self._fetch_ranges(ranges, if_match(version), answers)
+        var learned = String("")
+        var unknown = False
+        for ref r in answers:
+            if r.status == 412:
+                raise Error(OBJECT_CHANGED)
+            var v = version_of(r)
+            if v == "":
+                unknown = True
+                continue
+            if version != "" and v != version:
+                raise Error(OBJECT_CHANGED)
+            if learned == "":
+                learned = v
+            elif learned != v:
+                raise Error(OBJECT_CHANGED)
+        if unknown:
+            seen = ""
+        elif version == "":
+            seen = learned
+        else:
+            seen = version
+        return bufs^
+
+    def _fetch_ranges(
+        self,
+        ranges: List[ByteRange],
+        extra: List[Header],
+        mut answers: List[Response],
+    ) raises -> List[List[UInt8]]:
+        """`read_ranges` over HTTP or S3 with `extra` headers on every
+        request, keeping the answers' status and headers in `answers`."""
+        if self.backend == BACKEND_HTTP:
+            return self._http.fetch_ranges(ranges, extra, answers)
+        var plan = plan_ranges(ranges)
+        var reqs = List[BatchRequest]()
+        var what = List[String]()
+        self._s3_requests(plan, ranges, extra, reqs, what)
+        var resps = List[Response]()
+        if len(reqs) > 0:
+            resps = self._s3.get_many_responses(reqs, what)
+        var out = self._s3_assemble(plan, ranges, resps, 0)
+        answers = resps^
+        return out^
+
+    def _s3_requests(
+        self,
+        plan: CoalescedPlan,
+        ranges: List[ByteRange],
+        extra: List[Header],
+        mut reqs: List[BatchRequest],
+        mut what: List[String],
+    ) raises:
+        """Appends the signed GETs for `plan`'s fetches, then one per suffix
+        range (`Range: bytes=-N`), to send in one batch."""
+        for ref g in plan.fetches:
+            var last = g.offset + g.length - 1
+            reqs.append(
+                self._s3.signed_get(
+                    self._bucket, self._key, g.offset, last, extra.copy()
+                )
+            )
+            what.append(
+                self.uri + " bytes " + String(g.offset) + "-" + String(last)
+            )
+        for ref r in ranges:
+            if is_suffix(r):
+                reqs.append(
+                    self._s3.signed_get_suffix(
+                        self._bucket, self._key, r.length, extra.copy()
+                    )
+                )
+                what.append(self.uri + " bytes -" + String(r.length))
+
+    def _s3_assemble(
+        self,
+        plan: CoalescedPlan,
+        ranges: List[ByteRange],
+        mut resps: List[Response],
+        first: Int,
+    ) raises -> List[List[UInt8]]:
+        """The ranges, cut from the answers to `_s3_requests`, which start at
+        `resps[first]`. The bodies are taken; the rest of each answer stays.
+        A 412 gives empty bytes (the caller asked for `If-Match`)."""
+        var bufs = List[List[UInt8]](capacity=len(plan.fetches))
+        var at = first
+        for ref g in plan.fetches:
+            ref r = resps[at]
+            if r.status == 416:
+                raise Error(
+                    "s3: GET "
+                    + self.uri
+                    + " bytes "
+                    + String(g.offset)
+                    + ": HTTP 416 "
+                    + s3_error_message(r)
+                )
+            var body = List[UInt8]()
+            if r.status != 412:
+                swap(body, r.body)
+            bufs.append(body^)
+            at += 1
+        var alone = List[List[UInt8]]()
+        for k in range(len(ranges)):
+            if plan.group[k] >= 0:
+                continue
+            if not is_suffix(ranges[k]) or resps[at].status == 412:
+                alone.append(List[UInt8]())
+            else:
+                alone.append(
+                    suffix_body(
+                        resps[at], ranges[k].length, "s3: GET " + self.uri
+                    )
+                )
+            if is_suffix(ranges[k]):
+                at += 1
+        return assemble_parts(plan, ranges, bufs^, alone^)
 
     def location(self) -> String:
         return self.uri
@@ -256,20 +471,7 @@ struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
 
     def read_all(self) raises -> List[UInt8]:
         if self._cached():
-            var raw = self._uncached()
-            var v = self._version()
-            if v[0] == "":
-                return raw.read_all()
-            var length = v[1]
-            if length < 0:
-                length = self._cache.value().known_length(self.uri, v[0])
-            if length < 0:
-                length = raw.length()
-            var want = List[ByteRange]()
-            want.append(ByteRange(0, length))
-            var got = self._cache.value().read_ranges(
-                raw, self.uri, v[0], length, want
-            )
+            var got = self._read_cached(List[ByteRange](), True)
             return got.pop()
         if self.backend == BACKEND_LOCAL:
             return self._local.read_all()
@@ -279,9 +481,7 @@ struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
 
     def read_range(self, offset: Int, length: Int) raises -> List[UInt8]:
         if self._cached() and length > 0:
-            var want = List[ByteRange]()
-            want.append(ByteRange(offset, length))
-            var got = self._read_cached(want)
+            var got = self._read_cached([ByteRange(offset, length)], False)
             return got.pop()
         if self.backend == BACKEND_LOCAL:
             return self._local.read_range(offset, length)
@@ -289,6 +489,11 @@ struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
             return self._http.read_range(offset, length)
         if length <= 0:
             return List[UInt8]()
+        if offset < 0:
+            # "The last `length` bytes": `Range: bytes=-N`. The transports
+            # send no Range at all for a negative start, which used to fetch
+            # the whole object here.
+            return self._s3.get_suffix(self._bucket, self._key, length)
         return self._s3.get_object(
             self._bucket, self._key, offset, offset + length - 1
         )
@@ -298,7 +503,7 @@ struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
         are coalesced and the groups fetched at once. With a block cache,
         only the blocks not on local disk are fetched."""
         if self._cached():
-            return self._read_cached(ranges)
+            return self._read_cached(ranges, False)
         if self.backend == BACKEND_LOCAL:
             var out = List[List[UInt8]]()
             for k in range(len(ranges)):
@@ -308,12 +513,8 @@ struct AnyInputFile(BlockSource, Copyable, InputFile, Movable, RangeReader):
             return out^
         if self.backend == BACKEND_HTTP:
             return self._http.read_ranges(ranges)
-        var plan = plan_ranges(ranges)
-        var spans = List[Tuple[Int, Int]](capacity=len(plan.fetches))
-        for ref f in plan.fetches:
-            spans.append((f.offset, f.offset + f.length - 1))
-        var bufs = self._s3.get_ranges(self._bucket, self._key, spans)
-        return assemble(self, plan, ranges, bufs^)
+        var answers = List[Response]()
+        return self._fetch_ranges(ranges, List[Header](), answers)
 
 
 struct AnyOutputFile(Copyable, Movable, OutputFile):
@@ -779,7 +980,8 @@ struct FileIOResolver(Copyable, Movable):
         """`ranges[i]` of `locations[i]`, for every `i`, in order.
 
         Each file's ranges are coalesced as `read_ranges` does, and then every
-        group of every file on S3 is fetched in one batch: reading several
+        group (and suffix range) of every file on S3 is fetched in one
+        batch: reading several
         files' footers, or several files' column chunks, costs one round of
         requests rather than one per file. Other backends, and every file when
         the block cache is on, read file by file.
@@ -806,29 +1008,18 @@ struct FileIOResolver(Copyable, Movable):
                 continue
             var plan = plan_ranges(ranges[k])
             first.append(len(reqs))
-            for ref g in plan.fetches:
-                reqs.append(
-                    f._s3.signed_get(
-                        f._bucket, f._key, g.offset, g.offset + g.length - 1
-                    )
-                )
-                what.append(f.uri + " bytes " + String(g.offset))
+            f._s3_requests(plan, ranges[k], List[Header](), reqs, what)
             if not client:
                 client = f._s3.copy()
             on_s3.append(k)
             plans.append(plan^)
             inputs.append(f^)
-        if len(reqs) == 0:
-            return out^
-        var got = client.value().get_many(reqs, what)
+        var got = List[Response]()
+        if len(reqs) > 0:
+            got = client.value().get_many_responses(reqs, what)
         for i in range(len(on_s3)):
-            var bufs = List[List[UInt8]](capacity=len(plans[i].fetches))
-            for j in range(len(plans[i].fetches)):
-                var b = List[UInt8]()
-                swap(b, got[first[i] + j])
-                bufs.append(b^)
-            out[on_s3[i]] = assemble(
-                inputs[i], plans[i], ranges[on_s3[i]], bufs^
+            out[on_s3[i]] = inputs[i]._s3_assemble(
+                plans[i], ranges[on_s3[i]], got, first[i]
             )
         return out^
 

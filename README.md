@@ -374,7 +374,10 @@ by `max_gap` per join.
 
 Input order is preserved, a suffix range (`offset < 0`) is left on its own
 because where it lands is not known until the length is, and a short read is
-truncated rather than sliced past the end.
+truncated rather than sliced past the end. A suffix range is one
+`Range: bytes=-N` request, with no `HEAD` for the length, sent in the same
+batch as the groups; when the object is shorter than `N` it comes back whole,
+as HTTP has it.
 
 **The groups are fetched at once.** Row groups are megabytes apart, so a
 scan's groups don't coalesce into one, and on S3 each request waits tens of
@@ -414,12 +417,14 @@ print(io.block_cache().value().stats())  # hits, misses, evictions, bytes
 | `block-cache.max-bytes` | `1G` | byte budget; least recently used blocks are evicted past it |
 | `block-cache.block-size` | `1M` | sizes take `K`/`M`/`G`/`T` (binary) |
 | `block-cache.immutable-suffixes` | none | locations ending in one of these skip the ETag check |
+| `block-cache.min-free-bytes` | `0` (off) | free-space floor on the cache's filesystem |
+| `block-cache.version-max-age-ms` | `0` (off) | reuse a version learned this recently, without a `HEAD` |
 
 - A read is cut into blocks, each keyed by the object's URL, its version and
   the block number. Blocks on disk are served from there; the missing ones are
   fetched, **adjacent missing blocks as one range**, all of a read's ranges in
   one batch, and stored.
-- The version is the ETag (else Last-Modified) from a `HEAD` before each
+- The version is the ETag (else Last-Modified) from a `HEAD` before the
   read, so an overwritten object **never serves old blocks**: it gets new
   keys, and the old blocks age out. Iceberg data and manifest files are never
   rewritten in place; listing their suffixes in
@@ -427,17 +432,49 @@ print(io.block_cache().value().stats())  # hits, misses, evictions, bytes
   sends no request at all. An object with neither ETag nor Last-Modified is
   not cached, and neither is `version-hint.text`, which Iceberg rewrites on
   every commit. Local files are never cached.
-- Each block is one file (`<dir>/ab/<hash>-<n>.blk`) holding a SHA-256 of its
-  payload, written to a temporary name and renamed into place. The index is
-  **rebuilt from the directory** the first time a process opens it, and a
-  block whose checksum fails is deleted and fetched again.
+- **Fetched blocks are checked against that version** before they are stored,
+  so an object overwritten between the `HEAD` and the `GET`s is never stored
+  under its old ETag. The `GET`s carry `If-Match: <etag>` (S3, GCS and Azure
+  honour it; MinIO does on ranged `GET`s too), and the ETag or Last-Modified
+  of every answer is compared as well, for servers that ignore `If-Match`, a
+  weak ETag (never sent as `If-Match`) and Last-Modified-only objects. On a
+  412 or a different version the read takes the new version from a second
+  `HEAD` and is retried once; if the object changes again it is read past the
+  cache, as with the cache off. (A Last-Modified date counts whole seconds,
+  so two writes within one second are not told apart.)
+- **When none of a read's blocks is on disk**, for any version of the object,
+  there is no `HEAD`: the `GET`s' own ETag (or Last-Modified) keys the blocks
+  they bring. Every read of a new object, and the first read of new parts of
+  a known one, costs only its `GET`s. A suffix range (a Parquet footer read
+  as "the last N bytes") still needs the length first, so it is `HEAD`ed.
+- With `block-cache.version-max-age-ms` set, a read within that many
+  milliseconds of the moment this process last learned the object's version
+  (from a `HEAD` or a `GET`) uses that version without a `HEAD`: a fully
+  cached read sends no request at all. The trade: blocks already on disk are
+  served as of that version even if the object was overwritten inside the
+  window. Blocks that must be fetched are still checked against it, so an
+  overwrite is noticed (412) as soon as a read needs the store, and a read
+  never mixes two versions. Off by default, which keeps one `HEAD` per read
+  of a cached, non-immutable object.
+- `block-cache.min-free-bytes` (sizes as above) is a floor on the free space
+  of the filesystem holding the directory, read with `statvfs`: below it no
+  block is stored, and least recently used blocks are evicted until the
+  filesystem would have the floor free again, as far as the cache's own
+  blocks go. It is checked when the cache is opened and before each block is
+  stored. `objectstore.blockcache.free_bytes(path)` is the reading.
+- Each block is one file (`<dir>/ab/<object hash>-<version hash>-<n>.blk`)
+  holding a SHA-256 of its payload, written to a temporary name and renamed
+  into place. The index is **rebuilt from the directory** the first time a
+  process opens it, and a block whose checksum fails is deleted and fetched
+  again. Block files named the way the first version of the cache named them
+  (`<dir>/ab/<hash>-<n>.blk`) are deleted then.
 - One index per directory per process, shared by every resolver and thread;
   its lock covers bookkeeping only, never a read or a fetch.
   `BlockCache.stats()` counts hits, misses, evictions and corrupt blocks.
 
-Not yet: a free-space floor, coordination between processes sharing one
-directory (each enforces the budget over the blocks it knows), and LRU order
-across restarts (recovered blocks enter in the order they were written).
+Not yet: coordination between processes sharing one directory (each
+enforces the budget over the blocks it knows), and LRU order across restarts
+(recovered blocks enter in the order they were written).
 
 ## GCS and Azure
 

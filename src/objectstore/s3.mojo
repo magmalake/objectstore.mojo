@@ -36,6 +36,8 @@ from .http import (
     HttpClient,
     Response,
     instance_credentials_blob,
+    suffix_body,
+    suffix_range_header,
 )
 from .path import parse_uri, url_encode
 from .sigv4 import (
@@ -588,15 +590,45 @@ struct S3Client(Copyable, Movable):
             )
         return r.body.copy()
 
+    def get_suffix(
+        self, bucket: String, key: String, n: Int
+    ) raises -> List[UInt8]:
+        """The last `n` bytes of the object (`Range: bytes=-n`), or all of it
+        when it is shorter: one request, no `HEAD`."""
+        if n <= 0:
+            return List[UInt8]()
+        var r = self.request(
+            "GET",
+            bucket,
+            key,
+            List[QueryParam](),
+            Span[UInt8, ImmUntrackedOrigin](),
+            [suffix_range_header(n)],
+        )
+        if not r.ok() and r.status != 416:
+            raise Error(
+                "s3: GET "
+                + bucket
+                + "/"
+                + key
+                + ": HTTP "
+                + String(r.status)
+                + " "
+                + s3_error_message(r)
+            )
+        return suffix_body(r, n, "s3: GET " + bucket + "/" + key)
+
     def signed_get(
         self,
         bucket: String,
         key: String,
         range_start: Int = -1,
         range_end: Int = -1,
+        var extra: List[Header] = List[Header](),
     ) raises -> BatchRequest:
         """A signed `GET` of the object or the inclusive range `[start, end]`,
-        to send in a batch."""
+        to send in a batch. `extra` headers (`If-Match`, a suffix `Range`) are
+        signed with the rest."""
         var addr = self.url_for(bucket, key)
         var headers = self._signed_headers(
             "GET",
@@ -604,9 +636,45 @@ struct S3Client(Copyable, Movable):
             addr[2],
             List[QueryParam](),
             EMPTY_SHA256,
-            List[Header](),
+            extra^,
         )
         return BatchRequest.get(addr[0], headers^, range_start, range_end)
+
+    def signed_get_suffix(
+        self,
+        bucket: String,
+        key: String,
+        n: Int,
+        var extra: List[Header] = List[Header](),
+    ) raises -> BatchRequest:
+        """A signed `GET` of the object's last `n` bytes, to send in a batch;
+        read its answer with `suffix_body`."""
+        extra.append(suffix_range_header(n))
+        return self.signed_get(bucket, key, -1, -1, extra^)
+
+    def get_many_responses(
+        self, reqs: List[BatchRequest], what: List[String]
+    ) raises -> List[Response]:
+        """Runs signed `GET`s at once and returns the answers, headers
+        included. A failed one raises naming `what[i]`, except 412 (a failed
+        `If-Match`) and 416 (a range the object does not reach), which are
+        the caller's to judge."""
+        var resps = self.http.request_many(reqs)
+        for k in range(len(resps)):
+            if (
+                not resps[k].ok()
+                and resps[k].status != 412
+                and resps[k].status != 416
+            ):
+                raise Error(
+                    "s3: GET "
+                    + what[k]
+                    + ": HTTP "
+                    + String(resps[k].status)
+                    + " "
+                    + s3_error_message(resps[k])
+                )
+        return resps^
 
     def get_many(
         self, reqs: List[BatchRequest], what: List[String]

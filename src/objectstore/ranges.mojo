@@ -195,16 +195,42 @@ def assemble[
     """The caller's ranges, in order, cut from `buffers` (one per fetch of
     `plan`). A range a fetch answers exactly gets that buffer, uncopied; a
     suffix or empty range, which no fetch covers, is read on its own."""
+    var alone = List[List[UInt8]]()
+    for k in range(len(ranges)):
+        if plan.group[k] < 0:
+            # A suffix or empty range: nothing to coalesce it with.
+            alone.append(reader.read_range(ranges[k].offset, ranges[k].length))
+    return assemble_parts(plan, ranges, buffers^, alone^)
+
+
+def is_suffix(r: ByteRange) -> Bool:
+    """A non-empty suffix range: "the last `length` bytes"."""
+    return r.offset < 0 and r.length > 0
+
+
+def assemble_parts(
+    plan: CoalescedPlan,
+    ranges: List[ByteRange],
+    var buffers: List[List[UInt8]],
+    var alone: List[List[UInt8]],
+) -> List[List[UInt8]]:
+    """As `assemble`, with the ranges no fetch covers already read: `alone`
+    holds one buffer for each range whose `plan.group` is -1, in order (empty
+    for an empty range). For a backend that sends the suffix ranges in the
+    same batch as the fetches."""
     var members = List[Int](length=len(plan.fetches), fill=0)
     for k in range(len(ranges)):
         if plan.group[k] >= 0:
             members[plan.group[k]] += 1
     var out = List[List[UInt8]]()
+    var next_alone = 0
     for k in range(len(ranges)):
         var g = plan.group[k]
         if g < 0:
-            # A suffix or empty range: nothing to coalesce it with.
-            out.append(reader.read_range(ranges[k].offset, ranges[k].length))
+            var own = List[UInt8]()
+            swap(own, alone[next_alone])
+            next_alone += 1
+            out.append(own^)
             continue
         var at = plan.group_offset[k]
         if members[g] == 1 and at == 0 and len(buffers[g]) == ranges[k].length:

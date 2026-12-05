@@ -8,6 +8,10 @@ and prints the URL on stdout so the test runner can capture it.
 
 Routes:
   /files/<name>   GET/HEAD (Range aware), PUT (201/204), DELETE (204/404)
+  /etag/<name>    GET/HEAD of the same files with a strong ETag (from size and
+                  mtime), honouring If-Match with 412; ?ignore-if-match=1
+                  sends the ETag but ignores If-Match
+  /lm/<name>      GET/HEAD of the same files with Last-Modified and no ETag
   /echo           any method; body reports method, a chosen header, body length
   /headers/...    any method; body is the method, then every request header
                   exactly as received ("name: value", lowercased names, in
@@ -26,6 +30,7 @@ Routes:
   /flaky/<code>/<n>?key=k  fails with <code> the first n times a key is used,
                   then answers 200 — the retry tests' server
 """
+import email.utils
 import os
 import re
 import sys
@@ -72,7 +77,7 @@ class Handler(BaseHTTPRequestHandler):
             self.wfile.write(body)
 
     def _file_for(self, path):
-        name = path[len("/files/"):]
+        name = path.split("/", 2)[2] if path.count("/") >= 2 else ""
         if not re.fullmatch(r"[A-Za-z0-9._-]+", name or ""):
             return None
         return os.path.join(ROOT, name)
@@ -205,6 +210,47 @@ class Handler(BaseHTTPRequestHandler):
                 body.decode("utf-8", "replace"),
             )
             return self._send(200, out.encode("utf-8"), "text/plain")
+
+        if (path.startswith("/etag/") or path.startswith("/lm/")) and (
+            self.command in ("GET", "HEAD")
+        ):
+            target = self._file_for(path)
+            if target is None or not os.path.exists(target):
+                return self._send(404, b"not found")
+            st = os.stat(target)
+            if path.startswith("/etag/"):
+                tag = '"%x-%x"' % (st.st_mtime_ns, st.st_size)
+                extra = {"ETag": tag}
+                want = self.headers.get("If-Match")
+                if want is not None and params.get("ignore-if-match") != "1":
+                    if want.strip() != "*" and tag not in [
+                        w.strip() for w in want.split(",")
+                    ]:
+                        return self._send(412, b"precondition failed")
+            else:
+                extra = {
+                    "Last-Modified": email.utils.formatdate(
+                        st.st_mtime, usegmt=True
+                    )
+                }
+            with open(target, "rb") as fh:
+                data = fh.read()
+            total = len(data)
+            rng = self.headers.get("Range")
+            if rng and rng.startswith("bytes="):
+                spec = rng[len("bytes="):]
+                if spec.startswith("-"):
+                    start = max(0, total - int(spec[1:]))
+                    end = total - 1
+                else:
+                    lo, _, hi = spec.partition("-")
+                    start = int(lo)
+                    end = min(int(hi), total - 1) if hi else total - 1
+                if start >= total and total > 0:
+                    return self._send(416, b"range not satisfiable", extra=extra)
+                extra["Content-Range"] = "bytes %d-%d/%d" % (start, end, total)
+                return self._send(206, data[start:end + 1], extra=extra)
+            return self._send(200, data, extra=extra)
 
         if path.startswith("/files/"):
             target = self._file_for(path)
