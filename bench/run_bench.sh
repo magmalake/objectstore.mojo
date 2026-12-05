@@ -62,3 +62,7 @@ s.close()
 fi
 
 ./build/objectstore-bench
+
+# The block cache on its own, over an in-memory source (no server).
+mojo build bench/bench_blockcache.mojo -I src -o build/blockcache-bench || exit 1
+./build/blockcache-bench

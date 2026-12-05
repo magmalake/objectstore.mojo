@@ -159,6 +159,12 @@ echo "== running tests"
 ./build/objectstore-test
 STATUS=$?
 
+# Processes, not threads, sharing one block cache directory, some killed with
+# SIGKILL midway: the same binary in worker mode, over in-memory objects (the
+# cache does not depend on the backend, so this runs once).
+echo "== several processes sharing one block cache directory"
+python tests/block_cache_procs.py ./build/objectstore-test "$WORK/procs" || STATUS=1
+
 # The same suite over the pure-Mojo requests backend (objectstore#24), when
 # its sources are checked out: tools/fetch_requests.sh puts them in .deps/.
 DEPS="${OBJECTSTORE_REQUESTS_DEPS:-}"
