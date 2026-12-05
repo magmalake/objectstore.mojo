@@ -468,13 +468,54 @@ print(io.block_cache().value().stats())  # hits, misses, evictions, bytes
   process opens it, and a block whose checksum fails is deleted and fetched
   again. Block files named the way the first version of the cache named them
   (`<dir>/ab/<hash>-<n>.blk`) are deleted then.
+- Least recently used goes first. A hit sets the block file's mtime (at most
+  once a second per block), so the order survives a restart and other
+  processes see the use.
 - One index per directory per process, shared by every resolver and thread;
   its lock covers bookkeeping only, never a read or a fetch.
   `BlockCache.stats()` counts hits, misses, evictions and corrupt blocks.
 
-Not yet: coordination between processes sharing one directory (each
-enforces the budget over the blocks it knows), and LRU order across restarts
-(recovered blocks enter in the order they were written).
+### Several processes, one directory
+
+Several processes (say, the dista workers on one node) can share one cache
+directory. It must be on a **local filesystem**: the scheme relies on
+`rename`, `flock` and mtimes behaving as they do on a local disk, which NFS
+and other network filesystems do not promise.
+
+- **Reads are always right.** A block is renamed into place whole, under a
+  temporary name that carries its writer's identity, and its SHA-256 is
+  checked on every read, so a reader sees a whole block or none (a file cut
+  short by a crash fails the check and is fetched again). A block another
+  process evicts between lookup and read is a plain miss; one it is
+  replacing is read whole, old or new.
+- **Shared hits.** A block missing from a process's index is looked for on
+  disk before it is fetched: one failed `open` per missing block, or one
+  `listdir` of the object's subdirectory when no `HEAD` is planned, both
+  before a fetch anyway. What one process stores is a hit for the others at
+  once, with no restart.
+- **One budget for the directory.** Each process holds an exclusive `flock`
+  on a file of its own under `<dir>/.procs/` for as long as it lives; the
+  kernel drops it however the process dies, which is how the others tell it
+  has gone. Every 1/32 of `max-bytes` it stores (at least four blocks), a
+  process that shares the directory lists it under an exclusive `flock` on
+  `<dir>/.sync.lock`, takes in the blocks others stored and deleted, and
+  evicts least recently used blocks, whoever stored them, until the
+  directory is within the budget and the free-space floor. Nothing is
+  counted outside the directory, so a process killed at any point, even
+  holding a lock, leaves nothing to repair.
+- **The bound:** the block files total at most `max-bytes` plus, for each
+  process that has stored blocks since the last such pass (alive, or killed
+  since), 1/32 of `max-bytes` plus one block per thread writing at that
+  moment. Four processes with a 50 GiB
+  budget stay under 56.3 GiB, and come back under 50 GiB at the next
+  pass. The free-space floor is checked before every block is stored, so it
+  can be undershot by one block per process writing at that moment.
+- **Leftovers.** A temporary file is deleted when its writer has died (its
+  `.procs` lock is free), at the next open or pass of any process, as is
+  the `.procs` file of a dead process.
+- **Alone, nothing changes.** A process with the directory to itself skips
+  the listing and the disk lookups; it checks it is still alone with one
+  `stat` of `.procs/` per pass and at most once a second on a miss.
 
 ## GCS and Azure
 

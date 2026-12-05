@@ -12,6 +12,7 @@ from std.os import getenv, setenv, unsetenv
 from std.os.path import exists as path_exists
 from std.ffi import OwnedDLHandle, c_int, c_size_t, external_call
 from std.subprocess import run
+from std.sys import exit
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 from std.time import sleep
 
@@ -2431,6 +2432,16 @@ def _cache_dir(name: String) raises -> String:
     return d^
 
 
+def _block_files(dir: String) raises -> Int:
+    """How many block files `dir` holds (not counting `.procs/` and
+    `.sync.lock`, which say who has it open)."""
+    var n = 0
+    for loc in local_list(dir):
+        if loc.endswith(".blk"):
+            n += 1
+    return n
+
+
 def _check_range(
     got: List[UInt8], data: List[UInt8], offset: Int, length: Int
 ) raises:
@@ -2598,7 +2609,7 @@ def test_block_cache_stays_under_budget() raises:
     _ = cache.read_ranges(src, "mem://b", "v", len(data), w17)
     assert_equal(log.calls, calls + 2)
     # The files on disk are the index.
-    assert_equal(len(local_list(cfg.directory)), 4)
+    assert_equal(_block_files(cfg.directory), 4)
 
 
 def test_block_cache_survives_restart() raises:
@@ -2883,6 +2894,66 @@ def test_block_cache_has_blocks() raises:
     _ = log.calls
 
 
+def test_block_cache_shared_directory() raises:
+    """Two indexes over one directory, as two processes would have (each
+    `open_detached` registers like a process of its own): a block one
+    stores is a hit for the other at once, a block one evicts is a plain
+    miss for the other, the directory as a whole keeps to the budget, and a
+    temporary file is deleted only once its writer has gone."""
+    var cfg = BlockCacheConfig(_cache_dir("shared"))
+    cfg.block_size = 1024
+    # 32 blocks with their headers; the sync interval is then one block.
+    cfg.max_bytes = 32 * 1064
+    var a = BlockCache.open_detached(cfg)
+    var b = BlockCache.open_detached(cfg)
+    var data = _pattern(40 * 1024, 11)
+    var log = _SourceLog()
+    var src = _CountingSource(data.copy(), Int(Pointer(to=log)))
+
+    # Stored by a, read by b: no fetch, and b's has_blocks knows.
+    _ = a.read_ranges(src, "mem://s", "v", len(data), [ByteRange(0, 4096)])
+    assert_equal(log.calls, 1)
+    assert_true(b.has_blocks("mem://s", [ByteRange(1000, 10)]))
+    assert_true(not b.has_blocks("mem://s", [ByteRange(8000, 10)]))
+    var got = b.read_ranges(
+        src, "mem://s", "v", len(data), [ByteRange(0, 4096)]
+    )
+    assert_equal(log.calls, 1)
+    _check_range(got[0], data, 0, 4096)
+    assert_equal(b.stats().hits, 4)
+
+    # Deleted behind b's back (as a's eviction would): a miss, not corrupt.
+    a.clear()
+    got = b.read_ranges(src, "mem://s", "v", len(data), [ByteRange(0, 4096)])
+    _check_range(got[0], data, 0, 4096)
+    assert_equal(log.calls, 2)
+    assert_equal(b.stats().corrupt, 0)
+
+    # Both fill the directory with blocks of their own: each alone would
+    # keep 32, together they keep about 32, not 64.
+    for k in range(40):
+        var r: List[ByteRange] = [ByteRange(k * 1024, 1024)]
+        if k % 2 == 0:
+            _ = a.read_ranges(src, "mem://fill", "v", len(data), r)
+        else:
+            _ = b.read_ranges(src, "mem://fill", "v", len(data), r)
+    var on_disk = _block_files(cfg.directory)
+    assert_true(on_disk <= 32 + 2, String(on_disk, " blocks on disk"))
+    assert_true(on_disk >= 24, String(on_disk, " blocks on disk"))
+
+    # A temporary file of a writer that is alive (b's) stays; one of a
+    # writer that has gone (no lock under .procs/) is deleted on open.
+    var live = String(cfg.directory, "/ab/x.blk.tmp.", b._state()[].me, ".1")
+    var dead = String(cfg.directory, "/ab/x.blk.tmp.999999999-1-1.1")
+    LocalOutputFile(live).overwrite(Span(_pattern(10, 1)))
+    LocalOutputFile(dead).overwrite(Span(_pattern(10, 1)))
+    _ = BlockCache.open_detached(cfg)
+    assert_true(path_exists(live))
+    assert_true(not path_exists(dead))
+    local_delete(live)
+    _ = log.calls
+
+
 def test_free_bytes_matches_statvfs() raises:
     """`free_bytes` reads `struct statvfs` at offsets chosen per platform; a
     wrong layout reads some other field. Python's `os.statvfs` is the
@@ -3162,5 +3233,83 @@ def test_http_block_cache_versions() raises:
         local_delete(path)
 
 
+comptime _WORKER_OBJECTS = 8
+comptime _WORKER_BLOCK = 4096
+comptime _WORKER_OBJECT_BYTES = 24 * _WORKER_BLOCK + 1000
+
+
+def _cache_worker(dir: String) raises -> Int:
+    """One process of `tests/block_cache_procs.py`: random reads of eight
+    in-memory objects through the block cache in `dir`, each checked byte for
+    byte. Every process derives the same objects from their names, so a block
+    one of them stored is the right block for all. Prints one line of
+    counters and returns the number of wrong reads.
+
+    `OBJECTSTORE_CACHE_WORKER_SEED`, `_READS` (0: read every object once,
+    whole) and `_MAX_BYTES` set it up."""
+    var seed = Int(getenv("OBJECTSTORE_CACHE_WORKER_SEED", "1"))
+    var reads = Int(getenv("OBJECTSTORE_CACHE_WORKER_READS", "2000"))
+    var cfg = BlockCacheConfig(dir)
+    cfg.block_size = _WORKER_BLOCK
+    cfg.max_bytes = Int(getenv("OBJECTSTORE_CACHE_WORKER_MAX_BYTES", "262144"))
+    var cache = BlockCache.open(cfg)
+    var log = _SourceLog()
+    var objects = List[List[UInt8]]()
+    for k in range(_WORKER_OBJECTS):
+        objects.append(_pattern(_WORKER_OBJECT_BYTES, 100 + k))
+    var wrong = 0
+    var state = UInt32(seed * 2654435761 + 7)
+    var n = reads if reads > 0 else _WORKER_OBJECTS
+    for i in range(n):
+        var k = i if reads == 0 else Int(_xorshift32(state) % 8)
+        var off = 0
+        var length = _WORKER_OBJECT_BYTES
+        if reads > 0:
+            off = Int(_xorshift32(state) % UInt32(_WORKER_OBJECT_BYTES))
+            length = Int(_xorshift32(state) % UInt32(3 * _WORKER_BLOCK)) + 1
+        var src = _CountingSource(objects[k].copy(), Int(Pointer(to=log)))
+        var got = cache.read_ranges(
+            src,
+            String("mem://worker/", k),
+            "v1",
+            _WORKER_OBJECT_BYTES,
+            [ByteRange(off, length)],
+        )
+        var end = min(off + length, _WORKER_OBJECT_BYTES)
+        var ok = len(got[0]) == end - off
+        if ok:
+            for j in range(len(got[0])):
+                if got[0][j] != objects[k][off + j]:
+                    ok = False
+                    break
+        if not ok:
+            wrong += 1
+            print("WRONG object", k, "offset", off, "length", length)
+    var st = cache.stats()
+    print(
+        "worker seed=",
+        seed,
+        " hits=",
+        st.hits,
+        " misses=",
+        st.misses,
+        " evictions=",
+        st.evictions,
+        " corrupt=",
+        st.corrupt,
+        " wrong=",
+        wrong,
+        sep="",
+    )
+    _ = log.calls
+    return wrong
+
+
 def main() raises:
+    var worker = getenv("OBJECTSTORE_CACHE_WORKER", "")
+    if worker != "":
+        # A process of the shared-directory test, not the test suite.
+        if _cache_worker(worker) > 0:
+            exit(1)
+        return
     TestSuite.discover_tests[__functions_in_module()]().run()

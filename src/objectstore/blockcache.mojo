@@ -28,10 +28,29 @@ so a reader never sees half a block.
 The index lives in memory, one per directory per process, shared by every
 `BlockCache` value and every thread: a lookup, an insert and an eviction each
 take a short spin lock, and no I/O but deleting an evicted file (and, with a
-free-space floor, one `statvfs`) happens under it. Eviction is least-recently-used by the in-memory clock; blocks found on
-disk at start-up enter it in the order they were written. Several processes
-sharing one directory are not coordinated yet: each enforces the budget only
-over the blocks it knows about.
+free-space floor, one `statvfs`) happens under it. Eviction is
+least-recently-used; blocks found on disk enter at their mtime, which a hit
+sets (at most once a second per block), so the order survives a restart and
+is seen by other processes.
+
+Several processes may share one directory on a local filesystem:
+
+- Temporary names carry the writer's identity, so writers never collide, and
+  a temporary file is deleted only once its writer has died.
+- A block missing from a process's index is looked for on disk, so what one
+  process stores is a hit for the others at once; one another process
+  evicted is a miss.
+- Each process holds an exclusive `flock` on `<directory>/.procs/<id>` while
+  it lives (the kernel drops it however the process dies). Every
+  `_sync_every` bytes it stores (1/32 of the budget), a process that is not
+  alone lists the directory under an exclusive `flock` on
+  `<directory>/.sync.lock`, takes in what the others stored and deleted,
+  and evicts the directory as a whole down to the budget and the floor. A
+  process that is alone skips that, at the cost of one `stat`.
+- So the block files total at most the budget plus, for each process that
+  stored blocks since the last such look (alive, or killed since), 1/32 of
+  the budget and one block. No count is kept anywhere but in the directory
+  itself, so a process killed at any point leaves nothing to repair.
 
 Off unless `block-cache.directory` is set; see `BlockCacheConfig`.
 """
@@ -41,7 +60,7 @@ from std.collections import Dict
 from std.ffi import _Global, external_call
 from std.memory import OwnedPointer
 from std.os import listdir, makedirs, remove, stat
-from std.os.path import exists as path_exists, getsize, isdir
+from std.os.path import exists as path_exists
 from std.sys.info import CompilationTarget
 from std.time import monotonic
 
@@ -237,6 +256,11 @@ struct BlockCacheStats(Copyable, Movable, Writable):
 struct _Entry(Copyable, Movable):
     var size: Int
     var tick: Int
+    """Last use: nanoseconds since the epoch, made unique within the process
+    (see `_next_tick`), so it compares with file mtimes."""
+    var touched: Int
+    """When the file's mtime was last set to a use (by this process), or the
+    mtime it was found with."""
 
 
 @fieldwise_init
@@ -274,6 +298,22 @@ struct _State(Movable):
     var misses: Int
     var evictions: Int
     var corrupt: Int
+    var me: String
+    """This index's name under `<directory>/.procs/`, `<pid>-<ns>-<k>`: the
+    file it holds an exclusive `flock` on while the process lives, and the
+    owner part of its temporary file names."""
+    var me_fd: Int32
+    """The descriptor holding that lock, or -1."""
+    var unsynced: Int
+    """Bytes stored since the directory was last listed (`_sync_every`)."""
+    var syncing: Bool
+    var alone: Bool
+    """No other index had the directory open at the last check, and none
+    had died since the one before: the index is then the directory."""
+    var peers_at: Int
+    """When `alone` was last checked."""
+    var procs_mtime: Int
+    """The mtime of `.procs/` when it was last listed, or -1."""
 
     def __init__(out self, var directory: String, block_size: Int):
         self.lock = 0
@@ -293,6 +333,13 @@ struct _State(Movable):
         self.misses = 0
         self.evictions = 0
         self.corrupt = 0
+        self.me = String("")
+        self.me_fd = -1
+        self.unsynced = 0
+        self.syncing = False
+        self.alone = False
+        self.peers_at = 0
+        self.procs_mtime = -1
 
 
 struct _Registry(Movable):
@@ -378,14 +425,6 @@ def _is_hex2(name: String) -> Bool:
     return True
 
 
-def _mtime_ns(path: String) -> Int:
-    try:
-        var st = stat(path)
-        return st.st_mtimespec.tv_sec * 1_000_000_000 + st.st_mtimespec.tv_nsec
-    except:
-        return 0
-
-
 def _object_block_key(name: String) -> String:
     """`<2 hex>/<30 hex>#<block>` for a block file named
     `<2 hex>/<30 hex>-<32 hex>-<block>.blk`: the object and block number
@@ -410,9 +449,27 @@ def _object_block_key(name: String) -> String:
     )
 
 
-def _index_add(mut st: _State, name: String, size: Int):
-    """Puts a block in the index, or refreshes it, at the current tick."""
-    st.tick += 1
+def _now_ns() -> Int:
+    """Wall-clock nanoseconds since the epoch (`CLOCK_REALTIME`, 0 on macOS
+    and Linux), the clock file mtimes are on."""
+    var ts = SIMD[DType.int64, 2](0)
+    _ = external_call["clock_gettime", Int32](Int32(0), Pointer(to=ts))
+    return Int(ts[0]) * 1_000_000_000 + Int(ts[1])
+
+
+def _next_tick(mut st: _State) -> Int:
+    """Now, or one more than the last tick if the clock has not moved: ticks
+    stay unique and increasing within the process."""
+    st.tick = max(st.tick + 1, _now_ns())
+    return st.tick
+
+
+def _index_add(mut st: _State, name: String, size: Int, mtime: Int = -1):
+    """Puts a block in the index, or refreshes it: at the current tick, or,
+    for a file found on disk, at its mtime."""
+    var tick = mtime if mtime >= 0 else _next_tick(st)
+    if mtime > st.tick:
+        st.tick = mtime
     if name in st.index:
         try:
             st.used -= st.index[name].size
@@ -421,7 +478,7 @@ def _index_add(mut st: _State, name: String, size: Int):
     else:
         var key = _object_block_key(name)
         st.object_blocks[key] = st.object_blocks.get(key, 0) + 1
-    st.index[name] = _Entry(size, st.tick)
+    st.index[name] = _Entry(size, tick, tick)
     st.used += size
 
 
@@ -444,28 +501,202 @@ def _index_pop(mut st: _State, name: String) -> Bool:
     return True
 
 
-def _scan(mut st: _State) raises:
-    """Rebuilds the index from the directory: every `*.blk` file in a
-    two-hex-digit subdirectory, in the order the files were written. Left-over
-    temporary files from a process that died mid-write are deleted, and so
-    are block files named the way 0.5.x before the object hash led the name
-    did, which nothing would ever look up again."""
+# ── Several processes ──────────────────────────────────────────────────────
+#
+# Each index (one per directory per process) holds an exclusive `flock` on
+# `<directory>/.procs/<me>` for as long as the process lives; the kernel drops
+# it when the process dies, however it dies. Taking a shared lock on another
+# index's file therefore says whether that process is still there. Listing the
+# directory and evicting from it happen under an exclusive `flock` on
+# `<directory>/.sync.lock`, so two processes never evict for the same overflow.
+
+comptime _PROCS = ".procs"
+comptime _SYNC_LOCK = ".sync.lock"
+comptime _O_RDWR = Int32(2)
+comptime _LOCK_SH = Int32(1)
+comptime _LOCK_EX = Int32(2)
+comptime _LOCK_NB = Int32(4)
+comptime _TOUCH_EVERY_NS = 1_000_000_000
+"""A hit sets the block file's mtime, which is how other processes see the
+use, at most once a second per block and process."""
+comptime _MTIME_SETTLED_NS = 100_000_000
+"""100 ms, coarser than the timestamps of any local filesystem."""
+comptime _PEERS_EVERY_NS = 1_000_000_000
+"""How stale a lone process's belief that it is alone may get before it
+looks in `.procs/` again (see `BlockCache._shared`)."""
+
+
+def _fd_open(path: String) -> Int32:
+    """`openat(AT_FDCWD, path, O_RDWR)`, -1 if it fails. Not `open`, which
+    the standard library already declares with another signature, and never
+    with `O_CREAT`: both are variadic, and a mode would not be passed right.
+    """
+    var c = _cstr(path)
+    var cwd: Int32
+    comptime if CompilationTarget.is_macos():
+        cwd = -2
+    else:
+        cwd = -100
+    var fd = external_call["openat", Int32](cwd, c.unsafe_ptr(), _O_RDWR)
+    _ = c^
+    return fd
+
+
+def _fd_close(fd: Int32):
+    if fd >= 0:
+        _ = external_call["close", Int32](fd)
+
+
+def _flock(fd: Int32, op: Int32) -> Bool:
+    return external_call["flock", Int32](fd, op) == 0
+
+
+def _create_empty(path: String) -> Bool:
+    try:
+        if not path_exists(path):
+            var f = open(path, "a")
+            f^.close()
+        return True
+    except:
+        return False
+
+
+def _touch(path: String):
+    """Sets the file's mtime to now; nothing if it has gone."""
+    var c = _cstr(path)
+    _ = external_call["utimes", Int32](c.unsafe_ptr(), Int(0))
+    _ = c^
+
+
+def _held(path: String) -> Bool:
+    """Whether the process that registered `path` (under `.procs/`) is alive:
+    its exclusive lock is still held. A file whose lock can be taken, or that
+    is not there, belongs to a process that has gone; it is deleted."""
+    var fd = _fd_open(path)
+    if fd < 0:
+        return False
+    if not _flock(fd, _LOCK_SH | _LOCK_NB):
+        _fd_close(fd)
+        return True
+    _remove_quietly(path)
+    _fd_close(fd)
+    return False
+
+
+def _register(mut st: _State, address: Int):
+    """Creates `.procs/<me>` and takes the exclusive lock on it that tells
+    other processes this index is there. A failure leaves `me_fd` at -1:
+    others then cannot see this process, which costs sharing, not
+    correctness."""
+    st.me = String(_getpid(), "-", _now_ns(), "-", address)
+    var dir = st.directory + "/" + _PROCS
+    var path = dir + "/" + st.me
+    try:
+        makedirs(dir, exist_ok=True)
+    except:
+        return
+    for _ in range(3):
+        if not _create_empty(path):
+            return
+        var fd = _fd_open(path)
+        if fd < 0:
+            continue
+        if not _flock(fd, _LOCK_EX | _LOCK_NB):
+            _fd_close(fd)
+            continue
+        # Another process may have taken it for a dead one's between the
+        # create and the lock, and deleted it: then start again.
+        if path_exists(path):
+            st.me_fd = fd
+            return
+        _fd_close(fd)
+
+
+def _peers(st: _State) -> Tuple[Int, Bool]:
+    """How many other indexes have the directory open, and whether one that
+    had has died (its file is deleted here)."""
+    var dir = st.directory + "/" + _PROCS
+    var alive = 0
+    var dead = False
+    try:
+        for f in listdir(dir):
+            var name = String(f)
+            if name == st.me:
+                continue
+            if _held(dir + "/" + name):
+                alive += 1
+            else:
+                dead = True
+    except:
+        pass
+    return (alive, dead)
+
+
+def _procs_mtime(st: _State) -> Int:
+    """The mtime of `.procs/`, which moves whenever a process registers or a
+    dead one's file is deleted; -1 if it cannot be read."""
+    try:
+        var s = stat(st.directory + "/" + _PROCS)
+        return s.st_mtimespec.tv_sec * 1_000_000_000 + s.st_mtimespec.tv_nsec
+    except:
+        return -1
+
+
+def _tmp_owner(file: String) -> String:
+    """The `<me>` of whoever writes `<block>.blk.tmp.<me>.<serial>`, or `""`
+    when the name has no owner part."""
+    var at = file.find(".tmp.").or_else(-1)
+    if at < 0:
+        return String("")
+    var rest = String(file[byte = at + 5 :])
+    var dot = rest.find(".").or_else(-1)
+    if dot <= 0:
+        return String("")
+    return String(rest[byte=0:dot])
+
+
+@fieldwise_init
+struct _OnDisk(Copyable, Movable):
+    var name: String
+    var size: Int
+    var mtime: Int
+
+
+def _list_blocks(st: _State) raises -> List[_OnDisk]:
+    """Every `*.blk` file in a two-hex-digit subdirectory, with its size and
+    mtime. Deletes on the way the temporary files of processes that have
+    died (or whose name says no owner), and block files named the way 0.5.x
+    before the object hash led the name did, which nothing would ever look up
+    again. A file that vanishes while it is looked at (another process
+    evicted it) is skipped."""
+    var out = List[_OnDisk]()
     if not path_exists(st.directory):
         makedirs(st.directory, exist_ok=True)
-        return
-    var newest = 0
+        return out^
+    var owners = Dict[String, Bool]()
     for sub in listdir(st.directory):
         var name = String(sub)
         if not _is_hex2(name):
             continue
         var subdir = st.directory + "/" + name
-        if not isdir(subdir):
+        var files: List[String]
+        try:
+            files = listdir(subdir)
+        except:
             continue
-        for f in listdir(subdir):
+        for f in files:
             var file = String(f)
             var path = subdir + "/" + file
             if file.find(".tmp.").or_else(-1) >= 0:
-                _remove_quietly(path)
+                var owner = _tmp_owner(file)
+                if owner == st.me:
+                    continue
+                if owner != "" and owner not in owners:
+                    owners[owner] = _held(
+                        st.directory + "/" + _PROCS + "/" + owner
+                    )
+                if owner == "" or not owners.get(owner, False):
+                    _remove_quietly(path)
                 continue
             if not file.endswith(".blk"):
                 continue
@@ -473,13 +704,93 @@ def _scan(mut st: _State) raises:
             if _object_block_key(rel) == "":
                 _remove_quietly(path)
                 continue
-            var size = Int(getsize(path))
-            var t = _mtime_ns(path)
-            if t > newest:
-                newest = t
-            _index_add(st, rel, size)
-            st.index[rel].tick = t
-    st.tick = newest + 1
+            try:
+                var s = stat(path)
+                out.append(
+                    _OnDisk(
+                        rel^,
+                        Int(s.st_size),
+                        s.st_mtimespec.tv_sec * 1_000_000_000
+                        + s.st_mtimespec.tv_nsec,
+                    )
+                )
+            except:
+                pass
+    return out^
+
+
+def _merge(mut st: _State, listing: List[_OnDisk], started: Int):
+    """Makes the index what the directory holds: blocks other processes
+    stored are added at their mtime, blocks deleted under it are dropped
+    (unless used or stored since the listing `started`), and a later mtime
+    (another process's use) moves a block up."""
+    var on_disk = Dict[String, Int]()
+    for k in range(len(listing)):
+        on_disk[listing[k].name] = k
+    var gone = List[String]()
+    for e in st.index.items():
+        if e.key not in on_disk and e.value.tick < started:
+            gone.append(e.key)
+    for ref g in gone:
+        _ = _index_pop(st, g)
+    for ref d in listing:
+        if d.name in st.index:
+            try:
+                ref e = st.index[d.name]
+                if d.mtime > e.tick:
+                    e.tick = d.mtime
+                if d.mtime > e.touched:
+                    e.touched = d.mtime
+                if d.size != e.size:
+                    st.used += d.size - e.size
+                    e.size = d.size
+            except:
+                pass
+        else:
+            _index_add(st, d.name, d.size, d.mtime)
+
+
+def _sync_every(st: _State) -> Int:
+    """Bytes a process stores between two looks at the directory as a
+    whole (`BlockCache._sync`): 1/32 of the budget, at least four blocks."""
+    return max(st.max_bytes // 32, 4 * (_HEADER + st.block_size))
+
+
+def _lock_dir(directory: String) -> Int32:
+    """Waits for, and takes, the exclusive lock on `.sync.lock`; the
+    descriptor (closing it releases the lock), or -1 if there is none to
+    take, in which case the caller goes ahead unlocked."""
+    var path = directory + "/" + _SYNC_LOCK
+    if not _create_empty(path):
+        return -1
+    var fd = _fd_open(path)
+    if fd >= 0 and not _flock(fd, _LOCK_EX):
+        _fd_close(fd)
+        return -1
+    return fd
+
+
+def _scan(mut st: _State, address: Int) raises:
+    """Registers the index and builds it from the directory, in the order
+    the blocks were last used (to the second), then evicts down to the
+    budget and the floor, all under the directory's lock."""
+    if not path_exists(st.directory):
+        makedirs(st.directory, exist_ok=True)
+    _register(st, address)
+    var fd = _lock_dir(st.directory)
+    try:
+        var listing = _list_blocks(st)
+        _merge(st, listing, 0)
+        _evict_locked(st)
+        _ = _apply_floor_locked(st)
+    except e:
+        _fd_close(fd)
+        raise e^
+    _fd_close(fd)
+    st.procs_mtime = _procs_mtime(st)
+    var peers = _peers(st)
+    st.alone = peers[0] == 0
+    st.peers_at = _now_ns()
 
 
 def _evict_to(mut st: _State, budget: Int):
@@ -576,28 +887,33 @@ def _apply_floor_locked(mut st: _State, incoming: Int = 0) -> Bool:
     return free - incoming < st.min_free
 
 
-def _read_block(path: String) -> Optional[List[UInt8]]:
-    """The payload of a block file, or `None` when it is missing, short, or
-    its checksum does not match."""
+def _read_block(path: String, mut missing: Bool) -> Optional[List[UInt8]]:
+    """The payload of a block file, or `None` when it is missing (`missing`
+    is then set), short, or its checksum does not match. An open file stays
+    readable when another process deletes or replaces it, so the bytes read
+    are of one file, whole or (cut short by a crash) caught by the
+    checksum."""
+    missing = False
+    var raw: List[UInt8]
     try:
-        var raw: List[UInt8]
         with open(path, "r") as f:
             raw = f.read_bytes()
-        if len(raw) < _HEADER:
-            return None
-        var magic = _MAGIC.as_bytes()
-        for k in range(8):
-            if raw[k] != magic[k]:
-                return None
-        var payload = List[UInt8](capacity=len(raw) - _HEADER)
-        payload.extend(Span(raw)[_HEADER : len(raw)])
-        var digest = sha256(Span(payload))
-        for k in range(32):
-            if raw[8 + k] != digest[k]:
-                return None
-        return payload^
     except:
+        missing = not path_exists(path)
         return None
+    if len(raw) < _HEADER:
+        return None
+    var magic = _MAGIC.as_bytes()
+    for k in range(8):
+        if raw[k] != magic[k]:
+            return None
+    var payload = List[UInt8](capacity=len(raw) - _HEADER)
+    payload.extend(Span(raw)[_HEADER : len(raw)])
+    var digest = sha256(Span(payload))
+    for k in range(32):
+        if raw[8 + k] != digest[k]:
+            return None
+    return payload^
 
 
 # ---------------------------------------------------------------------------
@@ -667,14 +983,15 @@ struct BlockCache(Copyable, Movable):
                 addr = Int(Pointer(to=reg[].states[k][]))
                 break
         if addr == 0:
-            var st = _State(dir.copy(), config.block_size)
+            var owned = OwnedPointer(_State(dir.copy(), config.block_size))
+            addr = Int(Pointer(to=owned[]))
+            owned[].max_bytes = config.max_bytes
+            owned[].min_free = config.min_free_bytes
             try:
-                _scan(st)
+                _scan(owned[], addr)
             except e:
                 _spin_unlock(lock)
                 raise e^
-            var owned = OwnedPointer(st^)
-            addr = Int(Pointer(to=owned[]))
             reg[].directories.append(dir)
             reg[].states.append(owned^)
         _spin_unlock(lock)
@@ -694,14 +1011,18 @@ struct BlockCache(Copyable, Movable):
     def open_detached(config: BlockCacheConfig) raises -> BlockCache:
         """The cache in `config.directory` with an index of its own, rebuilt
         from the directory as a new process would see it, and shared with no
-        other `open`. For tests of restart recovery; two indexes over one
-        directory do not know about each other's blocks."""
+        other `open`. For tests of restart recovery and of several processes
+        sharing the directory: it registers under `.procs/` as a process of
+        its own would."""
         if config.block_size <= 0:
             raise Error("objectstore.blockcache: block size must be positive")
-        var st = _State(config.directory.copy(), config.block_size)
-        _scan(st)
-        var owned = OwnedPointer(st^)
+        var owned = OwnedPointer(
+            _State(config.directory.copy(), config.block_size)
+        )
         var addr = Int(Pointer(to=owned[]))
+        owned[].max_bytes = config.max_bytes
+        owned[].min_free = config.min_free_bytes
+        _scan(owned[], addr)
         var reg = _REGISTRY.get_or_create_ptr()
         var lock = Pointer[Int64, MutUntrackedOrigin](to=reg[].lock)
         _spin_lock(lock)
@@ -847,8 +1168,24 @@ struct BlockCache(Copyable, Movable):
             if String(prefix, "#", b) in st.object_blocks:
                 found = True
                 break
+        var dir = st.directory
         self._unlock()
-        return found
+        if found or not self._shared():
+            return found
+        # Not in the index: another process may have stored some, so list
+        # the object's subdirectory (before a fetch anyway).
+        var pb = prefix.as_bytes()
+        var sub = String(StringSpan(unsafe_from_utf8=Span(pb)[0:2]))
+        var want = Dict[String, Bool]()
+        for b in blocks:
+            want[String(prefix, "#", b)] = True
+        try:
+            for f in listdir(dir + "/" + sub):
+                if _object_block_key(sub + "/" + String(f)) in want:
+                    return True
+        except:
+            pass
+        return False
 
     # ── versions ───────────────────────────────────────────────────────────
     def note_version(self, object: String, version: String, length: Int):
@@ -908,27 +1245,40 @@ struct BlockCache(Copyable, Movable):
         self._lock()
         ref st = self._state()[]
         var known = name in st.index
+        var touch = False
         if known:
-            st.tick += 1
+            var now = _next_tick(st)
             try:
-                st.index[name].tick = st.tick
+                ref e = st.index[name]
+                e.tick = now
+                if now - e.touched >= _TOUCH_EVERY_NS:
+                    e.touched = now
+                    touch = True
             except:
                 pass
         var path = st.directory + "/" + name
         self._unlock()
-        if not known:
+        # Not in the index: another process may have stored it, so look on
+        # disk (one failed `open` when it has not, before a fetch anyway).
+        if not known and not self._shared():
             return None
-        var got = _read_block(path)
+        var missing = False
+        var got = _read_block(path, missing)
         self._lock()
         if got:
             st.hits += 1
+            if not known:
+                _index_add(st, name, _HEADER + len(got.value()))
         else:
-            # Missing (deleted under us) or corrupt: forget it either way.
-            if path_exists(path):
+            # Missing (another process evicted it) is a miss; a file that is
+            # there but fails its checks is corrupt and goes.
+            if not missing:
                 st.corrupt += 1
                 _remove_quietly(path)
             _ = _index_pop(st, name)
         self._unlock()
+        if touch and got:
+            _touch(path)
         return got^
 
     def _put(self, name: String, payload: Span[UInt8, _]):
@@ -945,7 +1295,7 @@ struct BlockCache(Copyable, Movable):
         self._unlock()
         if full:
             return
-        var tmp = String(path, ".tmp.", _getpid(), ".", serial)
+        var tmp = String(path, ".tmp.", st[].me, ".", serial)
         try:
             var subdir = (
                 st[].directory
@@ -965,8 +1315,98 @@ struct BlockCache(Copyable, Movable):
             return
         self._lock()
         _index_add(st[], name, size)
+        st[].unsynced += size
         _evict_locked(st[])
+        var sync = st[].unsynced >= _sync_every(st[]) and not st[].syncing
+        if sync:
+            st[].syncing = True
+            st[].unsynced = 0
         self._unlock()
+        if sync:
+            self._sync()
+
+    def _sync(self):
+        """Every `_sync_every` bytes stored: when other processes have the
+        directory open (or one that had has died), lists it under the
+        directory lock, makes the index what is on disk, and evicts the
+        directory as a whole down to the budget and the floor. Alone, the
+        index already is the directory, and this costs one `stat` of
+        `.procs/` (see `_peers`)."""
+        var st = self._state()
+        self._lock()
+        var was_alone = st[].alone
+        self._unlock()
+        var peers = self._peers()
+        var full = peers[0] > 0 or peers[1] or not was_alone
+        if full:
+            var fd = _lock_dir(st[].directory)
+            var started = _now_ns()
+            try:
+                var listing = _list_blocks(st[])
+                self._lock()
+                _merge(st[], listing, started)
+                _evict_locked(st[])
+                _ = _apply_floor_locked(st[])
+                self._unlock()
+            except:
+                pass
+            _fd_close(fd)
+        self._lock()
+        st[].alone = peers[0] == 0
+        st[].syncing = False
+        self._unlock()
+
+    def _peers(self) -> Tuple[Int, Bool]:
+        """`_peers`: how many other processes have the directory open, and
+        whether one that had has died. Without listing `.procs/` when the
+        index was alone at the last look and the directory's mtime has not
+        moved since: one `stat`. That mtime has to be older than the look by
+        `_MTIME_SETTLED_NS`, so that a filesystem's coarse timestamps cannot
+        hide a registration made just after it."""
+        var st = self._state()
+        self._lock()
+        var recorded = st[].procs_mtime
+        var settled = (
+            st[].alone
+            and recorded >= 0
+            and st[].peers_at - recorded >= _MTIME_SETTLED_NS
+        )
+        self._unlock()
+        var m = _procs_mtime(st[])
+        if settled and m == recorded:
+            self._lock()
+            st[].peers_at = _now_ns()
+            self._unlock()
+            return (0, False)
+        var peers = _peers(st[])
+        self._lock()
+        st[].procs_mtime = m
+        st[].peers_at = _now_ns()
+        self._unlock()
+        return peers
+
+    def _shared(self) -> Bool:
+        """Whether another process may have stored blocks this index does
+        not know about: some other process has the directory open, or had
+        since the index last matched it. Checked at most once a second while
+        the index is alone, so a lone process does not look on disk for
+        blocks it knows are not there."""
+        var st = self._state()
+        self._lock()
+        var alone = st[].alone
+        var fresh = _now_ns() - st[].peers_at < _PEERS_EVERY_NS
+        self._unlock()
+        if not alone:
+            return True
+        if fresh:
+            return False
+        var peers = self._peers()
+        self._lock()
+        if peers[0] > 0 or peers[1]:
+            st[].alone = False
+        alone = st[].alone
+        self._unlock()
+        return not alone
 
     # ── reads ──────────────────────────────────────────────────────────────
     def read_ranges[

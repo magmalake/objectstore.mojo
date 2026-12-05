@@ -11,6 +11,8 @@
 - Block cache: no `HEAD` when none of a read's blocks is cached.
 - Block cache: `block-cache.version-max-age-ms` and
   `block-cache.min-free-bytes`, both off by default.
+- Block cache: several processes can share one directory, with hits across
+  them and one byte budget for the whole directory (see the README).
 
 ### Fixed
 
