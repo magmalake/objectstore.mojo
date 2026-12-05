@@ -6,10 +6,11 @@ is what puts the servers there. Everything else (crypto, URIs, SigV4, XML,
 addressing) runs unconditionally and needs no network at all.
 """
 
+from std.atomic import Atomic
 from std.collections import Dict
 from std.os import getenv, setenv, unsetenv
 from std.os.path import exists as path_exists
-from std.ffi import OwnedDLHandle, c_size_t
+from std.ffi import OwnedDLHandle, c_int, c_size_t, external_call
 from std.testing import TestSuite, assert_equal, assert_raises, assert_true
 
 from sigv4_vectors import sigv4_cases
@@ -29,6 +30,12 @@ from objectstore.azure import (
     AzureConfig,
     BLOB_API_VERSION,
     parse_azure_uri,
+)
+from objectstore.blockcache import (
+    BlockCache,
+    BlockCacheConfig,
+    BlockSource,
+    parse_size,
 )
 from objectstore.fileio import (
     BACKEND_AZURE,
@@ -2246,6 +2253,459 @@ def test_from_env_falls_back_to_the_instance_role() raises:
         for name in materialize[_ROLE_ENV]():
             _set_env(name, saved[i])
             i += 1
+
+
+# ---------------------------------------------------------------------------
+# Block cache
+# ---------------------------------------------------------------------------
+
+
+struct _SourceLog(Movable):
+    """What a `_CountingSource` was asked for. Written under `lock`, since
+    the threaded test shares one."""
+
+    var lock: Int64
+    var calls: Int
+    var ranges: Int
+    var bytes: Int
+
+    def __init__(out self):
+        self.lock = 0
+        self.calls = 0
+        self.ranges = 0
+        self.bytes = 0
+
+
+@fieldwise_init
+struct _CountingSource(BlockSource, Copyable, Movable):
+    """An in-memory object that counts the requests the cache sends it."""
+
+    var data: List[UInt8]
+    var log_addr: Int
+
+    def read_ranges(self, ranges: List[ByteRange]) raises -> List[List[UInt8]]:
+        var log = Pointer[_SourceLog, MutUntrackedOrigin](
+            unsafe_from_address=self.log_addr
+        )
+        var lock = Pointer[Int64, MutUntrackedOrigin](to=log[].lock)
+        while True:
+            var expected = Int64(0)
+            if Atomic[Int64].compare_exchange(lock, expected, Int64(1)):
+                break
+        log[].calls += 1
+        log[].ranges += len(ranges)
+        Atomic[Int64].store(lock, Int64(0))
+        var out = List[List[UInt8]]()
+        for ref r in ranges:
+            var end = min(r.offset + r.length, len(self.data))
+            var piece = List[UInt8]()
+            if r.offset < end:
+                piece.extend(Span(self.data)[r.offset : end])
+            out.append(piece^)
+        return out^
+
+
+def _pattern(n: Int, seed: Int) -> List[UInt8]:
+    var out = List[UInt8](capacity=n)
+    for i in range(n):
+        out.append(UInt8((i * 131 + seed * 7 + i // 977) % 251))
+    return out^
+
+
+def _cache_dir(name: String) raises -> String:
+    var d = _scratch() + "/block-cache-" + name
+    if path_exists(d):
+        for loc in local_list(d):
+            local_delete(parse_uri(loc).local_path())
+    return d^
+
+
+def _check_range(
+    got: List[UInt8], data: List[UInt8], offset: Int, length: Int
+) raises:
+    var end = min(offset + length, len(data))
+    assert_equal(len(got), max(0, end - offset))
+    for i in range(len(got)):
+        if got[i] != data[offset + i]:
+            assert_equal(Int(got[i]), Int(data[offset + i]))
+
+
+def test_block_cache_config() raises:
+    assert_equal(parse_size("1048576"), 1048576)
+    assert_equal(parse_size("64K"), 64 * 1024)
+    assert_equal(parse_size("10 GiB"), 10 * 1024 * 1024 * 1024)
+    assert_equal(parse_size("2mb"), 2 * 1024 * 1024)
+    with assert_raises(contains="bad size"):
+        _ = parse_size("12 parsecs")
+    var props = Dict[String, String]()
+    assert_true(not BlockCacheConfig.from_properties(props))
+    props["block-cache.directory"] = "/var/cache/objectstore"
+    var cfg = BlockCacheConfig.from_properties(props).value().copy()
+    assert_equal(cfg.max_bytes, 1024 * 1024 * 1024)
+    assert_equal(cfg.block_size, 1024 * 1024)
+    props["block-cache.max-bytes"] = "20G"
+    props["block-cache.block-size"] = "256K"
+    props["block-cache.immutable-suffixes"] = ".parquet, .avro"
+    cfg = BlockCacheConfig.from_properties(props).value().copy()
+    assert_equal(cfg.max_bytes, 20 * 1024 * 1024 * 1024)
+    assert_equal(cfg.block_size, 256 * 1024)
+    assert_true(cfg.is_immutable("s3://b/t/data/00000-0.parquet"))
+    assert_true(cfg.is_immutable("s3://b/t/metadata/snap-1.avro"))
+    assert_true(not cfg.is_immutable("s3://b/t/metadata/version-hint.text"))
+    # The cache is off by default: a resolver without the property has none.
+    assert_true(not FileIOResolver().block_cache())
+
+
+def test_block_cache_hits_and_misses() raises:
+    """A second read of the same ranges is served from disk; adjacent missing
+    blocks go out as one range, and all of them in one call."""
+    var cfg = BlockCacheConfig(_cache_dir("hits"))
+    cfg.block_size = 1024
+    var cache = BlockCache.open(cfg)
+    cache.reset_stats()
+    var data = _pattern(10_000, 1)
+    var log = _SourceLog()
+    var src = _CountingSource(data.copy(), Int(Pointer(to=log)))
+    var want = List[ByteRange]()
+    want.append(ByteRange(100, 2500))  # blocks 0..2
+    want.append(ByteRange(6000, 100))  # block 5
+    want.append(ByteRange(9500, 1000))  # block 9, short, past the end
+    var got = cache.read_ranges(src, "mem://a", "v1", len(data), want)
+    assert_equal(log.calls, 1)
+    assert_equal(log.ranges, 3)
+    _check_range(got[0], data, 100, 2500)
+    _check_range(got[1], data, 6000, 100)
+    _check_range(got[2], data, 9500, 1000)
+    var st = cache.stats()
+    assert_equal(st.misses, 5)
+    assert_equal(st.hits, 0)
+    assert_equal(st.blocks, 5)
+
+    # Same ranges again: no source call at all.
+    var again = cache.read_ranges(src, "mem://a", "v1", len(data), want)
+    assert_equal(log.calls, 1)
+    for k in range(3):
+        assert_equal(again[k], got[k])
+    assert_equal(cache.stats().hits, 5)
+
+    # Blocks 2..6: 2 and 5 are on disk; 3-4 is one range and 6 another.
+    var mid = List[ByteRange]()
+    mid.append(ByteRange(2048, 5 * 1024))
+    var m = cache.read_ranges(src, "mem://a", "v1", len(data), mid)
+    assert_equal(log.calls, 2)
+    assert_equal(log.ranges, 5)
+    _check_range(m[0], data, 2048, 5 * 1024)
+
+    # A suffix range, the way a Parquet footer is read, with the length
+    # known: served from block 9, already on disk.
+    var foot = List[ByteRange]()
+    foot.append(ByteRange(-300, 300))
+    var f = cache.read_ranges(src, "mem://a", "v1", len(data), foot)
+    assert_equal(log.calls, 2)
+    _check_range(f[0], data, len(data) - 300, 300)
+
+    # Length unknown (an immutable file): the short last block on disk says
+    # where the object ends, so nothing past it is asked for.
+    var tail = List[ByteRange]()
+    tail.append(ByteRange(9300, 4000))
+    var t = cache.read_ranges(src, "mem://a", "v1", -1, tail)
+    assert_equal(log.calls, 2)
+    _check_range(t[0], data, 9300, 4000)
+
+
+def test_block_cache_new_version_is_not_stale() raises:
+    """A changed object (another ETag) never gets the old blocks."""
+    var cfg = BlockCacheConfig(_cache_dir("version"))
+    cfg.block_size = 512
+    var cache = BlockCache.open(cfg)
+    var old = _pattern(3000, 2)
+    var new = _pattern(3000, 3)
+    var log = _SourceLog()
+    var want = List[ByteRange]()
+    want.append(ByteRange(0, 3000))
+    var a = cache.read_ranges(
+        _CountingSource(old.copy(), Int(Pointer(to=log))),
+        "mem://v",
+        "etag:1",
+        3000,
+        want,
+    )
+    var b = cache.read_ranges(
+        _CountingSource(new.copy(), Int(Pointer(to=log))),
+        "mem://v",
+        "etag:2",
+        3000,
+        want,
+    )
+    assert_equal(log.calls, 2)
+    assert_true(a[0] == old)
+    assert_true(b[0] == new)
+
+
+def test_block_cache_stays_under_budget() raises:
+    var cfg = BlockCacheConfig(_cache_dir("budget"))
+    cfg.block_size = 1000
+    # Room for four blocks and their 40-byte headers.
+    cfg.max_bytes = 4 * 1040
+    var cache = BlockCache.open(cfg)
+    cache.reset_stats()
+    var data = _pattern(20_000, 4)
+    var log = _SourceLog()
+    var src = _CountingSource(data.copy(), Int(Pointer(to=log)))
+    for k in range(20):
+        var want = List[ByteRange]()
+        want.append(ByteRange(k * 1000, 1000))
+        var got = cache.read_ranges(src, "mem://b", "v", len(data), want)
+        _check_range(got[0], data, k * 1000, 1000)
+        assert_true(cache.stats().bytes <= cfg.max_bytes)
+    var st = cache.stats()
+    assert_equal(st.blocks, 4)
+    assert_equal(st.evictions, 16)
+    # Least recently used goes first: touch block 16, then add one more, and
+    # 17 (not 16) is the one evicted.
+    var w16 = List[ByteRange]()
+    w16.append(ByteRange(16_000, 10))
+    _ = cache.read_ranges(src, "mem://b", "v", len(data), w16)
+    var calls = log.calls
+    var w0 = List[ByteRange]()
+    w0.append(ByteRange(0, 10))
+    _ = cache.read_ranges(src, "mem://b", "v", len(data), w0)
+    _ = cache.read_ranges(src, "mem://b", "v", len(data), w16)
+    assert_equal(log.calls, calls + 1)
+    var w17 = List[ByteRange]()
+    w17.append(ByteRange(17_000, 10))
+    _ = cache.read_ranges(src, "mem://b", "v", len(data), w17)
+    assert_equal(log.calls, calls + 2)
+    # The files on disk are the index.
+    assert_equal(len(local_list(cfg.directory)), 4)
+
+
+def test_block_cache_survives_restart() raises:
+    """A new index over the same directory finds the blocks already there,
+    and drops one whose bytes were damaged."""
+    var cfg = BlockCacheConfig(_cache_dir("restart"))
+    cfg.block_size = 1024
+    var data = _pattern(8192, 5)
+    var log = _SourceLog()
+    var src = _CountingSource(data.copy(), Int(Pointer(to=log)))
+    var want = List[ByteRange]()
+    want.append(ByteRange(0, 8192))
+    var first = BlockCache.open_detached(cfg)
+    _ = first.read_ranges(src, "mem://r", "v", len(data), want)
+    assert_equal(log.calls, 1)
+
+    var second = BlockCache.open_detached(cfg)
+    assert_equal(second.stats().blocks, 8)
+    var got = second.read_ranges(src, "mem://r", "v", len(data), want)
+    assert_equal(log.calls, 1)
+    assert_true(got[0] == data)
+    assert_equal(second.stats().hits, 8)
+
+    # Flip one payload byte of block 3 and leave a torn temporary file.
+    var path = cfg.directory + "/" + second.block_name("mem://r", "v", 3)
+    var raw = LocalInputFile(path).read_all()
+    raw[100] = raw[100] ^ 0xFF
+    LocalOutputFile(path).overwrite(Span(raw))
+    LocalOutputFile(path + ".tmp.1.1").overwrite(Span(raw))
+
+    var third = BlockCache.open_detached(cfg)
+    assert_true(not path_exists(path + ".tmp.1.1"))
+    var again = third.read_ranges(src, "mem://r", "v", len(data), want)
+    assert_true(again[0] == data)
+    var st = third.stats()
+    assert_equal(st.corrupt, 1)
+    assert_equal(st.hits, 7)
+    assert_equal(st.misses, 1)
+    assert_equal(log.calls, 2)
+    assert_equal(log.ranges, 2)
+
+
+@fieldwise_init
+struct _ThreadCtx(Movable):
+    var cache_addr: Int
+    var data: List[UInt8]
+    var log_addr: Int
+    var seed: Int
+    var failures: Int
+
+
+comptime _OpaquePtr = Pointer[UInt8, MutUntrackedOrigin]
+
+
+def _reader_thread(arg: _OpaquePtr) -> _OpaquePtr:
+    var ctx = Pointer[_ThreadCtx, MutUntrackedOrigin](
+        unsafe_from_address=Int(arg)
+    )
+    try:
+        var cache = BlockCache(unsafe_state_address=ctx[].cache_addr)
+        var src = _CountingSource(ctx[].data.copy(), ctx[].log_addr)
+        var state = UInt32(ctx[].seed * 2654435761 + 1)
+        for _ in range(200):
+            var off = Int(_xorshift32(state) % 60_000)
+            var n = Int(_xorshift32(state) % 5000) + 1
+            var want = List[ByteRange]()
+            want.append(ByteRange(off, n))
+            var got = cache.read_ranges(
+                src, "mem://t", "v", len(ctx[].data), want
+            )
+            var end = min(off + n, len(ctx[].data))
+            if len(got[0]) != end - off:
+                ctx[].failures += 1
+                continue
+            for i in range(len(got[0])):
+                if got[0][i] != ctx[].data[off + i]:
+                    ctx[].failures += 1
+                    break
+    except:
+        ctx[].failures += 1000
+    return arg
+
+
+def test_block_cache_threads() raises:
+    """Eight threads reading overlapping ranges through one small cache, so
+    lookups, inserts and evictions race: every byte must still be right and
+    the budget held."""
+    var cfg = BlockCacheConfig(_cache_dir("threads"))
+    cfg.block_size = 1024
+    cfg.max_bytes = 24 * 1064
+    var cache = BlockCache.open(cfg)
+    var data = _pattern(64_000, 6)
+    var log = _SourceLog()
+    var ctxs = List[_ThreadCtx]()
+    for t in range(8):
+        ctxs.append(
+            _ThreadCtx(
+                cache_addr=cache._addr,
+                data=data.copy(),
+                log_addr=Int(Pointer(to=log)),
+                seed=t + 1,
+                failures=0,
+            )
+        )
+    var tids = List[UInt64]()
+    for t in range(8):
+        var tid = UInt64(0)
+        var rc = external_call[
+            "pthread_create",
+            c_int,
+            Pointer[UInt64, MutUntrackedOrigin],
+            Int,
+            def(_OpaquePtr) thin -> _OpaquePtr,
+            _OpaquePtr,
+        ](
+            Pointer[UInt64, MutUntrackedOrigin](
+                unsafe_from_address=Int(Pointer(to=tid))
+            ),
+            0,
+            _reader_thread,
+            _OpaquePtr(unsafe_from_address=Int(Pointer(to=ctxs[t]))),
+        )
+        assert_equal(Int(rc), 0)
+        tids.append(tid)
+    for t in range(8):
+        _ = external_call["pthread_join", c_int, UInt64, Int](tids[t], 0)
+    for t in range(8):
+        assert_equal(ctxs[t].failures, 0)
+    var st = cache.stats()
+    assert_true(st.bytes <= cfg.max_bytes)
+    assert_true(st.hits > 0)
+    assert_true(st.evictions > 0)
+
+
+def _minio_cached_io(dir: String) -> FileIOResolver:
+    var io = _minio_io()
+    io.set(String("block-cache.directory"), dir)
+    io.set(String("block-cache.block-size"), String("256K"))
+    io.set(String("block-cache.immutable-suffixes"), String(".parquet"))
+    return io^
+
+
+def test_s3_block_cache() raises:
+    """Against MinIO: results identical with the cache on and off, a second
+    read of the same ranges sends no GET, and an overwritten object is read
+    anew."""
+    if _s3_endpoint() == "":
+        print("SKIP test_s3_block_cache: no S3 server")
+        return
+    var plain = _minio_io()
+    var io = _minio_cached_io(_cache_dir("s3"))
+    var cache = io.block_cache().value().copy()
+    cache.reset_stats()
+    var n = 3 * 1024 * 1024 + 12345
+    var data = _pattern(n, 7)
+    var loc = String("s3://") + _s3_bucket() + "/block-cache/obj.bin"
+    var pq = String("s3://") + _s3_bucket() + "/block-cache/data.parquet"
+    plain.write(loc, Span(data))
+    plain.write(pq, Span(data))
+    var want = List[ByteRange]()
+    want.append(ByteRange(0, 4))
+    want.append(ByteRange(300_000, 900_000))
+    want.append(ByteRange(2_500_000, 1000))
+    want.append(ByteRange(-8, 8))
+
+    # The suffix range is checked against the data, not against an uncached
+    # read: that one is compared without it.
+    var first3 = List[ByteRange]()
+    for k in range(3):
+        first3.append(want[k].copy())
+    var off = plain.new_input(loc).read_ranges(first3)
+    var on = io.new_input(loc).read_ranges(want)
+    assert_equal(len(on), 4)
+    for k in range(3):
+        assert_true(on[k] == off[k])
+    _check_range(on[3], data, n - 8, 8)
+    off.append(on[3].copy())
+    assert_true(cache.stats().misses > 0)
+
+    # Second read: a HEAD for the ETag and no GET.
+    reset_pool_stats()
+    reset_batch_stats()
+    var hits = cache.stats().hits
+    var again = io.new_input(loc).read_ranges(want)
+    for k in range(len(on)):
+        assert_true(again[k] == off[k])
+    assert_true(cache.stats().hits > hits)
+    if shim_abi() >= 4:
+        assert_equal(pool_stats()[0], 1)
+        assert_equal(batch_stats()[0], 0)
+
+    # An immutable file is not even HEADed the second time.
+    _ = io.new_input(pq).read_ranges(want)
+    reset_pool_stats()
+    reset_batch_stats()
+    var p2 = io.new_input(pq).read_ranges(want)
+    for k in range(len(p2)):
+        assert_true(p2[k] == off[k])
+    if shim_abi() >= 4:
+        assert_equal(pool_stats()[0], 0)
+        assert_equal(batch_stats()[0], 0)
+    assert_true(io.read_all(pq) == data)
+
+    # Overwritten: a new ETag, so new bytes.
+    var data2 = _pattern(n, 8)
+    plain.write(loc, Span(data2))
+    var fresh = io.new_input(loc).read_range(300_000, 1000)
+    _check_range(fresh, data2, 300_000, 1000)
+    assert_true(io.read_all(loc) == data2)
+    assert_true(cache.stats().bytes <= cache.max_bytes())
+    plain.delete(loc)
+    plain.delete(pq)
+
+
+def test_resolver_block_cache_skips_local_and_version_hint() raises:
+    """Local files and `version-hint.text` are read directly."""
+    var dir = _scratch()
+    var io = FileIOResolver()
+    io.set(String("block-cache.directory"), _cache_dir("local"))
+    var path = dir + "/bc-local.txt"
+    io.write(String("file://") + path, String("abc").as_bytes())
+    var f = io.new_input(String("file://") + path)
+    assert_true(not f._cached())
+    assert_equal(io.read_text(String("file://") + path), "abc")
+    var h = io.new_input("https://example.invalid/t/metadata/version-hint.text")
+    assert_true(not h._cache)
+    var d = io.new_input("https://example.invalid/t/data/x.parquet")
+    assert_true(Bool(d._cache))
 
 
 def main() raises:
