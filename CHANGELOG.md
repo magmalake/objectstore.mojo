@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.0 - 2026-12-07
+
 - A local-disk block cache for remote reads, off by default: set
   `block-cache.directory` (see the README).
 - Block cache: fetched blocks are checked against their version
