@@ -478,7 +478,8 @@ struct S3Client(Copyable, Movable):
             if key != "":
                 path += "/" + key
         else:
-            host = bucket + "." + host
+            var bucket_host = bucket + "." + host
+            host = bucket_host^
             path = String("/") + key
         var url = scheme + "://" + host + url_encode(path, encode_slash=False)
         return Tuple(url^, _host_header(scheme, host), path^)
