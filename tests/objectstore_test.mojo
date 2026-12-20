@@ -19,6 +19,9 @@ from std.time import sleep
 
 from sigv4_vectors import sigv4_cases
 
+from evloop import block_on
+from objectstore.aio import ReadRangesMany, RequestMany
+
 from objectstore.crypto import (
     Sha256,
     from_hex,
@@ -776,22 +779,24 @@ def test_http_connection_reuse() raises:
 
 def test_http_offers_only_http1() raises:
     """Against a server that prefers HTTP/2, single requests and batches
-    still negotiate HTTP/1.1: HTTP/2 would put a whole batch on one
-    connection."""
+    still use HTTP/1.1: HTTP/2 would put a whole batch on one connection.
+    libcurl offers only http/1.1; evloop offers no protocol (no ALPN), which
+    the server reports as None and which also means HTTP/1.1."""
     var base = getenv("OBJECTSTORE_TEST_TLS", "")
     if base == "":
         print("SKIP test_http_offers_only_http1: no server")
         return
+    var want = "None" if "evloop" in backend_name() else "http/1.1"
     var c = HttpClient()
     c.verify_tls = False
-    assert_equal(c.get(base + "/").text(), "http/1.1")
+    assert_equal(c.get(base + "/").text(), want)
     var reqs = List[BatchRequest]()
     for _ in range(4):
         reqs.append(BatchRequest.get(base + "/"))
     var got = c.request_many(reqs, max_parallel=4)
     assert_equal(len(got), 4)
     for k in range(len(got)):
-        assert_equal(got[k].text(), "http/1.1")
+        assert_equal(got[k].text(), want)
 
 
 def test_http_dedicated_pool() raises:
@@ -2275,6 +2280,85 @@ def test_s3_read_ranges_many() raises:
         assert_equal(batch_stats()[0], 6)
     for ref loc in locs:
         io.delete(loc)
+
+
+def test_s3_read_ranges_many_async() raises:
+    """`objectstore.aio.ReadRangesMany` gives what read_ranges_many gives: three
+    files on S3, a suffix range, and a local file alongside."""
+    if _s3_endpoint() == "":
+        print("SKIP test_s3_read_ranges_many_async: no S3 server")
+        return
+    var io = _minio_io()
+    var locs = List[String]()
+    var ranges = List[List[ByteRange]]()
+    var n = 2 * 1024 * 1024
+    for f in range(3):
+        var data = List[UInt8](capacity=n)
+        for i in range(n):
+            data.append(UInt8((i * 11 + f * 17) % 251))
+        var loc = String("s3://") + _s3_bucket() + "/async-ranges/f" + String(f)
+        io.write(loc, Span(data))
+        locs.append(loc)
+        var want: List[ByteRange] = [
+            ByteRange(7 + f, 4000),
+            ByteRange(1024 * 1024, 90_000),
+            ByteRange(-1000, 1000),
+        ]
+        ranges.append(want^)
+    var local = _scratch() + "/async-local.bin"
+    var ldata = List[UInt8](length=50_000, fill=UInt8(42))
+    io.write(local, Span(ldata))
+    locs.append(local)
+    var lr: List[ByteRange] = [ByteRange(10, 100)]
+    ranges.append(lr^)
+    var sync = io.read_ranges_many(locs, ranges)
+    var got = block_on(ReadRangesMany(io, locs.copy(), ranges.copy()))
+    assert_equal(len(got), 4)
+    for f in range(4):
+        assert_equal(len(got[f]), len(sync[f]))
+        for k in range(len(sync[f])):
+            assert_true(got[f][k] == sync[f][k], "file " + String(f) + " range " + String(k))
+    for ref loc in locs:
+        io.delete(loc)
+
+
+def test_s3_read_ranges_many_async_missing_object() raises:
+    if _s3_endpoint() == "":
+        print("SKIP test_s3_read_ranges_many_async_missing_object: no S3 server")
+        return
+    var io = _minio_io()
+    var locs = List[String]()
+    locs.append(String("s3://") + _s3_bucket() + "/async-ranges/nope")
+    var ranges = List[List[ByteRange]]()
+    var r: List[ByteRange] = [ByteRange(0, 10)]
+    ranges.append(r^)
+    with assert_raises(contains="HTTP 404"):
+        _ = block_on(ReadRangesMany(io, locs^, ranges^))
+
+
+def test_request_many_async_retries_each_request() raises:
+    """RequestMany retries a request on its own while the others carry on,
+    and hands back a permanent status rather than raising."""
+    var base = _http_base()
+    if base == "":
+        print("SKIP test_request_many_async_retries_each_request: no server")
+        return
+    var c = HttpClient()
+    c.retry = _fast_retries(3)
+    var reqs = List[BatchRequest]()
+    reqs.append(BatchRequest.get(base + "/flaky/503/2?key=am1"))
+    reqs.append(BatchRequest.get(base + "/files/hello.txt"))
+    reqs.append(BatchRequest.get(base + "/flaky/501/5?key=am2"))
+    reqs.append(
+        BatchRequest.get(base + "/files/hello.txt", range_start=0, range_end=4)
+    )
+    var got = block_on(RequestMany(c, reqs^, 2))
+    assert_equal(got[0].status, 200)
+    assert_equal(_attempts(base, String("am1")), 3)
+    assert_equal(got[1].text(), "hello objectstore\n")
+    assert_equal(got[2].status, 501)
+    assert_equal(_attempts(base, String("am2")), 1)
+    assert_equal(got[3].text(), "hello")
 
 
 def test_s3_virtual_host_addressing() raises:

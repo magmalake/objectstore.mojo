@@ -20,6 +20,9 @@ mojo = "==1.3.0"
 # non-variadic surface and installs lib/libobjectstoremojo.so into the env.
 libcurl = ">=8,<9"
 objectstore-shim = { path = "shim" }
+# objectstore.aio (reads as futures) and objectstore.http_evloop (a transport):
+# magmalake/evloop.mojo, flare's reactor and futures outside its server.
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }
 # The HTTP tests run against a throwaway `python -m http.server`; the S3
 # tests run against MinIO. Both are driven by tests/run_tests.sh.
 python = ">=3.10,<3.14"
@@ -49,6 +52,8 @@ minio-server = ">=2025.10.15"
 # The dlopen test runs twice, the second time with CONDA_PREFIX unset: the
 # shim must then be found through the binary's rpath, as from a plain shell.
 test = { cmd = "bash tests/run_tests.sh && mojo build tests/dlopen_test.mojo -I src -o build/dlopen-test && ./build/dlopen-test && env -u CONDA_PREFIX ./build/dlopen-test" }
+# The same tests twice: on libcurl, then on objectstore.http_evloop.
+test-evloop = { cmd = "OBJECTSTORE_EVLOOP=1 bash tests/run_tests.sh" }
 # Tests plus a CLI build, so a broken CLI fails CI too.
 check = { depends-on = ["test", "cli"] }
 cli = { cmd = "mkdir -p build && mojo build src/main.mojo -I src -o build/objectstore-mojo" }
@@ -74,9 +79,13 @@ backend = { name = "pixi-build-mojo", version = "0.*" }
 [package.build.config.pkg]
 path = "src/objectstore"
 name = "objectstore"
+# evloop-mojo arrives as a package in the host prefix; pixi-build-mojo does
+# not add it to the import path on its own.
+extra-args = ["-I", "$PREFIX/lib/mojo"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0"
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
@@ -84,3 +93,4 @@ mojo-compiler = "==1.3.0"
 [package.run-dependencies]
 mojo-compiler = "==1.3.0"
 objectstore-shim = { path = "shim" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }

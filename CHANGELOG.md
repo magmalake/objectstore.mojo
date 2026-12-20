@@ -2,6 +2,20 @@
 
 ## Unreleased
 
+- objectstore depends on [evloop](https://github.com/magmalake/evloop.mojo):
+  [flare](https://github.com/ehsanmok/flare)'s reactor and poll-based futures
+  (by Ehsan M. Kermani) outside its HTTP server, with an HTTP/1.1 client and
+  TLS over OpenSSL 3 loaded with `dlopen`.
+- `objectstore.aio`: reads as evloop futures. `ReadRangesMany` is
+  `read_ranges_many` as a future (the same coalescing, signing and answers),
+  and `RequestMany` is `request_many`, each request retried on its own while
+  the rest carry on. For callers inside an evloop task, such as a scan that
+  overlaps reading with decoding.
+- `objectstore.http_evloop`: an HTTP transport over evloop, with no C shim.
+  `http_evloop.install()` opts in; libcurl stays the default. A batch keeps
+  `max_parallel` requests in flight on one thread. `pixi run test-evloop`
+  runs the whole suite on it.
+
 ## 0.6.2 - 2026-12-20
 
 - Connections outlive the thread that opened them: an exiting thread's are
