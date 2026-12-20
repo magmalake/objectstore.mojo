@@ -139,8 +139,8 @@ class Handler(BaseHTTPRequestHandler):
             )
 
         if path == "/attempts/reset":
-            # The suite runs twice against one server (libcurl, then the
-            # requests backend); the second run starts from zero.
+            # For a suite run more than once against one server: each run
+            # starts from zero.
             with STATE_LOCK:
                 ATTEMPTS.clear()
             return self._send(200, b"reset\n", "text/plain")

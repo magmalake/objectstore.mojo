@@ -46,10 +46,7 @@ caller's back on a method the server might have already acted on.
 can install another transport once, before its first request, with
 `install_backend`: then requests, batches, pools, their stats, the clock
 SigV4 signs with and the instance-role lookup all go through it, and the
-shim is never loaded. `objectstore_requests.install()` is one, over the
-pure-Mojo `requests` package (objectstore#24). It is a separate package
-because Mojo resolves every import at build time: importing it is the build
-switch, and a build that doesn't import it never needs `requests`.
+shim is never loaded.
 """
 
 from std.ffi import _Global, OwnedDLHandle, c_int, c_long, c_long_long, c_size_t

@@ -2,6 +2,11 @@
 
 ## Unreleased
 
+- Removed the `objectstore_requests` prototype, the transport over the
+  pure-Mojo `requests` package (objectstore#24). It was never in the conda
+  package; libcurl is still the default and `install_backend` still takes
+  another transport.
+
 ## 0.6.1 - 2026-12-19
 
 ## 0.6.0 - 2026-12-07
