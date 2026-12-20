@@ -1676,7 +1676,7 @@ def _assert_only_signed_headers(report: String, what: String) raises:
             or name == "content-length"
             or name == "user-agent"
             or name == "accept"
-            # Hop-by-hop, so never signed; the requests backend sends it.
+            # Hop-by-hop, so never signed; a transport may send it.
             or name == "connection",
             what + " sent unsigned header '" + name + "': " + report,
         )

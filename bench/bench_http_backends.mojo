@@ -1,33 +1,30 @@
-"""`libcurl` vs the requests backend (objectstore#24), on the same URLs.
+"""Raw HTTP reads of one URL: whole objects, ranges, batches and threads.
 
-    BACKEND=curl|requests URL=<object url> MODE=<mode> ./bench-http-backends
+    URL=<object url> MODE=<mode> ./bench-http-backends
 
 Modes (SIZE and COUNT in the environment, sizes in bytes):
     whole    GET the whole object COUNT times
     ranges   COUNT sequential range GETs of SIZE bytes, spread over the object
-    batch    the same ranges through request_many, 16 at a time (libcurl
-             keeps 16 in flight; the requests backend runs them one by one)
+    batch    the same ranges through request_many, 16 at a time
     threads  the same ranges from THREADS threads, each its own requests
     setup    PUT a SIZE-byte object to S3 (BUCKET, KEY; S3Config.from_env)
              and print a presigned GET URL for it, valid for a day
 
-Prints one line: mode, backend, requests, bytes, seconds, MB/s; measure CPU
-time from outside (e.g. getrusage of the child). Build, after
-tools/fetch_requests.sh, with threads.mojo checked out next to this repo:
+Prints one line: mode, transport, requests, bytes, seconds, MB/s; measure CPU
+time from outside (e.g. getrusage of the child). Build, with threads.mojo
+checked out next to this repo:
 
     mojo build bench/bench_http_backends.mojo -I src \
-        -I .deps/requests -I .deps/tls -I .deps/tcp -I .deps/url -I .deps/json \
         -I ../threads.mojo/src -I ../threads.mojo/compat -o build/bench-http-backends
 
-Over HTTPS the requests backend trusts $SSL_CERT_FILE (a self-signed MinIO's
-CA appended to the system bundle, say); libcurl trusts its own bundle.
+To compare another transport, call its `install_backend` first in `main`.
+Over HTTPS libcurl trusts its own CA bundle.
 """
 
 from std.os import getenv
 from std.time import perf_counter_ns
 
-import objectstore_requests
-from objectstore.http import BatchRequest, Header, HttpClient
+from objectstore.http import BatchRequest, Header, HttpClient, backend_name
 from objectstore.s3 import S3Client, S3Config
 from threads import parallel_for
 
@@ -79,9 +76,6 @@ def _thread_task(t: Int, mut job: Job) -> None:
 
 
 def main() raises:
-    var backend = getenv("BACKEND", "curl")
-    if backend == "requests":
-        objectstore_requests.install()
     var mode = getenv("MODE", "ranges")
     var size = atol(getenv("SIZE", "1048576"))
     var count = atol(getenv("COUNT", "64"))
@@ -157,7 +151,7 @@ def main() raises:
     var secs = Float64(perf_counter_ns() - t0) / 1e9
     print(
         mode,
-        backend,
+        backend_name(),
         "requests=" + String(n),
         "bytes=" + String(total),
         "secs=" + String(secs),
