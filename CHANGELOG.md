@@ -6,6 +6,9 @@
   parked, at most 16 threads' worth, and the next new thread takes them over.
   An Iceberg scan that fetches each group of files on a new thread used to
   open a connection for nearly every file.
+- Requests use HTTP/1.1 only. Over HTTP/2 curl sent a whole batch down one
+  open connection, which made batched reads from a store that offers HTTP/2
+  about half as fast.
 - Removed the `objectstore_requests` prototype, the transport over the
   pure-Mojo `requests` package (objectstore#24). It was never in the conda
   package; libcurl is still the default and `install_backend` still takes

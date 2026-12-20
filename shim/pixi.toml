@@ -1,6 +1,6 @@
 [package]
 name = "objectstore-shim"
-version = "0.3.0"
+version = "0.3.1"
 description = "C FFI shim for objectstore-mojo: libobjectstoremojo.so over libcurl, dlopened at runtime. ABI 6: a range is received once into the caller's buffer."
 
 [package.build]

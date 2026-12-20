@@ -60,6 +60,18 @@ export OBJECTSTORE_TEST_DIR="$WORK/scratch"
 mkdir -p "$OBJECTSTORE_TEST_DIR"
 echo "== http server at $OBJECTSTORE_TEST_HTTP"
 
+# HTTPS that prefers HTTP/2, with a throwaway self-signed certificate.
+openssl req -x509 -newkey rsa:2048 -nodes -days 2 -subj /CN=127.0.0.1 \
+    -keyout "$WORK/tls.key" -out "$WORK/tls.crt" 2>/dev/null || exit 1
+python tests/tls_alpn_server.py "$WORK/tls.crt" "$WORK/tls.key" > "$WORK/tls.url" &
+PIDS+=($!)
+for _ in $(seq 1 100); do
+    [ -s "$WORK/tls.url" ] && break
+    sleep 0.1
+done
+export OBJECTSTORE_TEST_TLS="$(cat "$WORK/tls.url")"
+echo "== https server at $OBJECTSTORE_TEST_TLS"
+
 # ── instance metadata ──────────────────────────────────────────────────────
 # Nothing here runs on EC2, so the instance-role lookup is off for every test
 # but the one that turns it back on against this mock.
