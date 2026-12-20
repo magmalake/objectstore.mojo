@@ -2,14 +2,19 @@
 
 ## Unreleased
 
-- `objectstore_evloop`, a transport over
-  [evloop](https://github.com/magmalake/evloop.mojo):
-  [flare](https://github.com/ehsanmok/flare)'s reactor and futures (by Ehsan
-  M. Kermani) outside its HTTP server, with an HTTP/1.1 client and TLS over
-  OpenSSL 3 loaded with `dlopen`, so no C shim. `objectstore_evloop.install()`
-  opts in; a batch keeps `max_parallel` requests in flight on one thread.
-  `pixi run test-evloop` runs the whole suite on it (89 of 89 pass). Like
-  `objectstore_requests`, it is not in the conda package yet.
+- objectstore depends on [evloop](https://github.com/magmalake/evloop.mojo):
+  [flare](https://github.com/ehsanmok/flare)'s reactor and poll-based futures
+  (by Ehsan M. Kermani) outside its HTTP server, with an HTTP/1.1 client and
+  TLS over OpenSSL 3 loaded with `dlopen`.
+- `objectstore.aio`: reads as evloop futures. `ReadRangesMany` is
+  `read_ranges_many` as a future (the same coalescing, signing and answers),
+  and `RequestMany` is `request_many`, each request retried on its own while
+  the rest carry on. For callers inside an evloop task, such as a scan that
+  overlaps reading with decoding.
+- `objectstore.http_evloop`: an HTTP transport over evloop, with no C shim.
+  `http_evloop.install()` opts in; libcurl stays the default. A batch keeps
+  `max_parallel` requests in flight on one thread. `pixi run test-evloop`
+  runs the whole suite on it.
 
 ## 0.6.1 - 2026-12-19
 

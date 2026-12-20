@@ -1,4 +1,16 @@
-"""objectstore's transport over evloop (magmalake/evloop.mojo).
+"""objectstore's HTTP transport over evloop (magmalake/evloop.mojo), no C shim.
+
+libcurl stays the default; a program opts in with one call before its first
+request:
+
+```mojo
+from objectstore import http_evloop
+
+def main() raises:
+    http_evloop.install()
+    ...  # every objectstore request now goes through evloop
+```
+
 
 evloop is flare's reactor and futures (github.com/ehsanmok/flare, MIT, Ehsan
 M. Kermani) taken out of its HTTP server, plus a small HTTP/1.1 client and
@@ -10,9 +22,9 @@ What maps to what:
 
 | objectstore              | here                                                |
 |--------------------------|-----------------------------------------------------|
-| `SHARED_POOL`            | a free list of `evloop.http.HttpPool`s: a thread    |
-|                          | takes one per request or batch and puts it back, so |
-|                          | threads never share one, and its keep-alive         |
+| `SHARED_POOL`            | `objectstore.aio`'s free list of `HttpPool`s: a     |
+|                          | thread takes one per request or batch and puts it   |
+|                          | back, so threads never share one, and its keep-alive|
 |                          | connections serve whichever thread takes it next    |
 | `new_connection_pool`    | one dedicated `HttpPool`                            |
 | `pool_stats`             | requests made, connections opened                   |
@@ -47,9 +59,15 @@ from evloop.http import (
     HttpRequest,
     HttpResponse,
 )
-from evloop.tls import TlsConnector
 
-from objectstore.http import (
+from .aio import (
+    PooledHttp,
+    checkin_pool,
+    checkout_pool,
+    evloop_request,
+    from_evloop,
+)
+from .http import (
     BATCH_POOL,
     BatchRequest,
     Header,
@@ -62,24 +80,11 @@ from objectstore.http import (
 comptime _MAX_REDIRECTS = 5
 
 
-struct _Pooled(Movable):
-    var pool: HttpPool
-    var verify: Bool
-
-    def __init__(out self, verify: Bool) raises:
-        self.verify = verify
-        if verify:
-            self.pool = HttpPool()
-        else:
-            self.pool = HttpPool(tls=TlsConnector(verify=False))
-
-
 struct _State(Movable):
     var lock: Int64
-    var free: List[_Pooled]
     var private: Dict[Int, Int]
     """pool id -> index into `dedicated`"""
-    var dedicated: List[_Pooled]
+    var dedicated: List[PooledHttp]
     var next_pool: Int
     var stats: Dict[Int, Tuple[Int, Int]]
     """pool id (SHARED_POOL, BATCH_POOL or a private one) -> (requests, connects)"""
@@ -90,9 +95,8 @@ struct _State(Movable):
 
     def __init__(out self):
         self.lock = 0
-        self.free = List[_Pooled]()
         self.private = Dict[Int, Int]()
-        self.dedicated = List[_Pooled]()
+        self.dedicated = List[PooledHttp]()
         self.next_pool = 1
         self.stats = Dict[Int, Tuple[Int, Int]]()
         self.imds_known = False
@@ -105,7 +109,7 @@ def _new_state() -> _State:
     return _State()
 
 
-comptime _STATE = _Global["objectstore_evloop_state", _new_state]
+comptime _STATE = _Global["objectstore_http_evloop_state", _new_state]
 
 
 def _lock() raises:
@@ -129,53 +133,6 @@ def _count(pool: Int, requests: Int, connects: Int) raises:
     var cur = st.stats.get(pool, Tuple(0, 0))
     st.stats[pool] = Tuple(cur[0] + requests, cur[1] + connects)
     _unlock()
-
-
-def _checkout(verify: Bool) raises -> _Pooled:
-    """A pooled `HttpPool` with this TLS setting, or a new one."""
-    _lock()
-    ref st = _STATE.get_or_create_ptr()[]
-    for k in range(len(st.free) - 1, -1, -1):
-        if st.free[k].verify == verify:
-            var p = st.free.pop(k)
-            _unlock()
-            return p^
-    _unlock()
-    return _Pooled(verify)
-
-
-def _checkin(var p: _Pooled) raises:
-    _lock()
-    _STATE.get_or_create_ptr()[].free.append(p^)
-    _unlock()
-
-
-def _request_of(
-    method: String,
-    url: String,
-    headers: List[Header],
-    var body: List[UInt8],
-    range_start: Int,
-    range_end: Int,
-) raises -> HttpRequest:
-    var hs = List[EHeader]()
-    for k in range(len(headers)):
-        hs.append(EHeader(headers[k].name, headers[k].value))
-    if range_start >= 0:
-        var r = "bytes=" + String(range_start) + "-"
-        if range_end >= 0:
-            r += String(range_end)
-        hs.append(EHeader("Range", r))
-    return HttpRequest(method, url, hs^, body^)
-
-
-def _convert(var resp: HttpResponse) -> Response:
-    var hs = List[Header]()
-    for k in range(len(resp.headers)):
-        hs.append(Header(resp.headers[k].name, resp.headers[k].value))
-    var body = List[UInt8]()
-    swap(body, resp.body)
-    return Response(resp.status, hs^, body^)
 
 
 def _send(
@@ -220,7 +177,7 @@ def _with_redirects(
     for _ in range(_MAX_REDIRECTS + 1):
         var resp = _send(
             pool,
-            _request_of(m, u, headers, b.copy(), range_start, range_end),
+            evloop_request(m, u, headers, b.copy(), range_start, range_end),
             timeout_ms,
         )
         var s = resp.status
@@ -233,7 +190,7 @@ def _with_redirects(
             m = "GET"
             b = List[UInt8]()
     raise Error(
-        "objectstore_evloop: more than "
+        "objectstore.http_evloop: more than "
         + String(_MAX_REDIRECTS)
         + " redirects from "
         + url
@@ -266,7 +223,7 @@ def _request(
         ref st = _STATE.get_or_create_ptr()[]
         if pool not in st.private:
             _unlock()
-            raise Error("objectstore_evloop: unknown pool " + String(pool))
+            raise Error("objectstore.http_evloop: unknown pool " + String(pool))
         # A private pool belongs to one thread at a time (objectstore.http);
         # HttpPool is a shared handle, so this copy is the same pool.
         var hp = st.dedicated[st.private[pool]].pool
@@ -291,8 +248,8 @@ def _request(
         _count(pool, 1, hp.stats()[0] - before)
         if not got:
             raise Error(failure)
-        return _convert(got.take())
-    var c = _checkout(verify_tls)
+        return from_evloop(got.take())
+    var c = checkout_pool(verify_tls)
     var before = c.pool.stats()[0]
     var got: Optional[HttpResponse] = None
     var failure = String()
@@ -311,10 +268,10 @@ def _request(
     except e:
         failure = String(e)
     _count(SHARED_POOL, 1, c.pool.stats()[0] - before)
-    _checkin(c^)
+    checkin_pool(c^)
     if not got:
         raise Error(failure)
-    return _convert(got.take())
+    return from_evloop(got.take())
 
 
 def _request_many(
@@ -324,7 +281,7 @@ def _request_many(
     max_parallel: Int,
 ) raises -> List[Optional[Response]]:
     """All of them on one thread, `max_parallel` in flight at once."""
-    var c = _checkout(verify_tls)
+    var c = checkout_pool(verify_tls)
     var before = c.pool.stats()[0]
     var calls = List[Try[Timeout[HttpCall]]](capacity=len(reqs))
     for k in range(len(reqs)):
@@ -334,7 +291,7 @@ def _request_many(
                 Timeout[HttpCall](
                     HttpCall(
                         c.pool,
-                        _request_of(
+                        evloop_request(
                             r.method,
                             r.url,
                             r.headers,
@@ -351,18 +308,18 @@ def _request_many(
         JoinAll[Try[Timeout[HttpCall]]](calls^, limit=max(max_parallel, 1))
     )
     _count(BATCH_POOL, len(reqs), c.pool.stats()[0] - before)
-    _checkin(c^)
+    checkin_pool(c^)
     var out = List[Optional[Response]](capacity=len(got))
     for k in range(len(got)):
         if got[k]:
-            out.append(_convert(got[k].take()))
+            out.append(from_evloop(got[k].take()))
         else:
             out.append(None)
     return out^
 
 
 def _pool_new() raises -> Int:
-    var p = _Pooled(True)
+    var p = PooledHttp(True)
     _lock()
     ref st = _STATE.get_or_create_ptr()[]
     var id = st.next_pool
@@ -380,7 +337,7 @@ def _pool_free(pool: Int) raises:
     ref st = _STATE.get_or_create_ptr()[]
     if pool in st.private:
         var idx = st.private.pop(pool)
-        st.dedicated[idx] = _Pooled(True)  # the old pool's sockets close
+        st.dedicated[idx] = PooledHttp(True)  # the old pool's sockets close
     _unlock()
 
 

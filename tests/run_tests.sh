@@ -233,13 +233,12 @@ if [ -n "$DEPS" ]; then
     fi
 fi
 
-# The same suite over the evloop backend, when its sources are checked out:
-# tools/fetch_evloop.sh puts them in .deps/evloop. evloop is flare's reactor
-# and futures with an HTTP/1.1 client and TLS over dlopen'd OpenSSL; a
-# batch's requests are in flight together on one thread.
-EVDEPS="${OBJECTSTORE_EVLOOP_DEPS:-}"
-if [ -n "$EVDEPS" ]; then
-    echo "== building tests on the evloop backend ($EVDEPS)"
+# The same suite over objectstore.http_evloop (`pixi run test-evloop`):
+# evloop is flare's reactor and futures with an HTTP/1.1 client and TLS over
+# dlopen'd OpenSSL, and a batch's requests are in flight together on one
+# thread. evloop-mojo is a dependency, so nothing needs fetching.
+if [ "${OBJECTSTORE_EVLOOP:-}" = "1" ]; then
+    echo "== building tests on the evloop backend"
     gen=build/evloop-backend
     mkdir -p "$gen"
     tests=$(sed -n 's/^def \(test_[A-Za-z0-9_]*\)(.*/\1/p' tests/objectstore_test.mojo)
@@ -261,7 +260,7 @@ if [ -n "$EVDEPS" ]; then
         for t in $tests; do printf '%s, ' "$t"; done
         echo ')]().run()'
     } > "$gen/main.mojo"
-    mojo build "$gen/main.mojo" -I src -I tests -I "$EVDEPS/evloop/src" \
+    mojo build "$gen/main.mojo" -I src -I tests \
         -o build/evloop-backend-test || exit 1
     echo "== running tests on the evloop backend"
     ./build/evloop-backend-test > "$WORK/evloop.log" 2>&1
