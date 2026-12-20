@@ -15,6 +15,10 @@
   `http_evloop.install()` opts in; libcurl stays the default. A batch keeps
   `max_parallel` requests in flight on one thread. `pixi run test-evloop`
   runs the whole suite on it.
+- Removed the `objectstore_requests` prototype, the transport over the
+  pure-Mojo `requests` package (objectstore#24). It was never in the conda
+  package; libcurl is still the default and `install_backend` still takes
+  another transport.
 
 ## 0.6.1 - 2026-12-19
 

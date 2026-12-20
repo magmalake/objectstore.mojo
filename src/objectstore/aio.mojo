@@ -29,7 +29,6 @@ is made and puts it back when it is dropped, so threads never share one.
 """
 
 from std.atomic import Atomic
-from std.collections import Dict
 from std.ffi import _Global
 
 from evloop import JoinAll, Sleep, Timeout

@@ -19,7 +19,7 @@ from std.time import sleep
 
 from sigv4_vectors import sigv4_cases
 
-from evloop import JoinAll, block_on
+from evloop import block_on
 from objectstore.aio import ReadRangesMany, RequestMany
 
 from objectstore.crypto import (
@@ -1679,7 +1679,7 @@ def _assert_only_signed_headers(report: String, what: String) raises:
             or name == "content-length"
             or name == "user-agent"
             or name == "accept"
-            # Hop-by-hop, so never signed; the requests backend sends it.
+            # Hop-by-hop, so never signed; a transport may send it.
             or name == "connection",
             what + " sent unsigned header '" + name + "': " + report,
         )

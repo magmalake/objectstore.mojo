@@ -1,9 +1,9 @@
 """The whole objectstore test suite again, over the evloop backend.
 
 tests/run_tests.sh builds and runs it when OBJECTSTORE_EVLOOP=1 (`pixi run
-test-evloop`), the same way it runs the suite over the requests backend: a generated main imports each
-`def test_*` of tests/objectstore_test.mojo by name, calls `before_tests`
-below, runs them, and the script checks how many ran.
+test-evloop`): a generated main imports each `def test_*` of
+tests/objectstore_test.mojo by name, calls `before_tests` below, runs them,
+and the script checks how many ran.
 """
 
 from std.os import getenv
