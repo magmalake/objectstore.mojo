@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+- Connections outlive the thread that opened them: an exiting thread's are
+  parked, at most 16 threads' worth, and the next new thread takes them over.
+  An Iceberg scan that fetches each group of files on a new thread used to
+  open a connection for nearly every file.
 - Removed the `objectstore_requests` prototype, the transport over the
   pure-Mojo `requests` package (objectstore#24). It was never in the conda
   package; libcurl is still the default and `install_backend` still takes
