@@ -774,6 +774,26 @@ def test_http_connection_reuse() raises:
     assert_true("count=1" in c.get(base + "/ports").text())
 
 
+def test_http_offers_only_http1() raises:
+    """Against a server that prefers HTTP/2, single requests and batches
+    still negotiate HTTP/1.1: HTTP/2 would put a whole batch on one
+    connection."""
+    var base = getenv("OBJECTSTORE_TEST_TLS", "")
+    if base == "":
+        print("SKIP test_http_offers_only_http1: no server")
+        return
+    var c = HttpClient()
+    c.verify_tls = False
+    assert_equal(c.get(base + "/").text(), "http/1.1")
+    var reqs = List[BatchRequest]()
+    for _ in range(4):
+        reqs.append(BatchRequest.get(base + "/"))
+    var got = c.request_many(reqs, max_parallel=4)
+    assert_equal(len(got), 4)
+    for k in range(len(got)):
+        assert_equal(got[k].text(), "http/1.1")
+
+
 def test_http_dedicated_pool() raises:
     """A private pool opens exactly one connection and no more."""
     var base = _http_base()

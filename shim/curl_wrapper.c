@@ -36,6 +36,11 @@
  * 16-thread scan inside curl_multi_perform. A client from
  * os_http_client_new still belongs to one thread at a time.
  *
+ * HTTP/1.1 only: over HTTP/2 curl multiplexes, so once connections are kept
+ * open a batch's requests all go down one of them, sharing one TCP window,
+ * instead of one each. Against Hetzner's object storage that made 1 MB ranges,
+ * 16 at a time, half as fast.
+ *
  * Build: shim/pixi.toml (pixi-build-cmake) -> $CONDA_PREFIX/lib/libobjectstoremojo.so
  */
 
@@ -559,6 +564,7 @@ static os_http_result *request_impl(os_http_client *client,
     curl_easy_setopt(h, CURLOPT_TCP_KEEPIDLE, 30L);
     curl_easy_setopt(h, CURLOPT_TCP_KEEPINTVL, 15L);
     curl_easy_setopt(h, CURLOPT_MAXCONNECTS, 16L);
+    curl_easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     /*
      * Deliberately no CURLOPT_ACCEPT_ENCODING: transparent gzip would make
      * Content-Length describe the compressed body, so a HEAD would report the
@@ -1029,6 +1035,7 @@ static long batch_add_impl(os_http_batch *b,
     curl_easy_setopt(h, CURLOPT_HEADERDATA, (void *)&it->r->headers);
     curl_easy_setopt(h, CURLOPT_NOSIGNAL, 1L);
     if (g_share) curl_easy_setopt(h, CURLOPT_SHARE, g_share);
+    curl_easy_setopt(h, CURLOPT_HTTP_VERSION, (long)CURL_HTTP_VERSION_1_1);
     curl_easy_setopt(h, CURLOPT_TCP_KEEPALIVE, 1L);
     curl_easy_setopt(h, CURLOPT_TCP_KEEPIDLE, 30L);
     curl_easy_setopt(h, CURLOPT_TCP_KEEPINTVL, 15L);
