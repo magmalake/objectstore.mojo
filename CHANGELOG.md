@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.6.2 - 2026-12-20
+
 - Connections outlive the thread that opened them: an exiting thread's are
   parked, at most 16 threads' worth, and the next new thread takes them over.
   An Iceberg scan that fetches each group of files on a new thread used to
