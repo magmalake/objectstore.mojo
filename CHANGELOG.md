@@ -2,6 +2,15 @@
 
 ## Unreleased
 
+- `objectstore_evloop`, a transport over
+  [evloop](https://github.com/magmalake/evloop.mojo):
+  [flare](https://github.com/ehsanmok/flare)'s reactor and futures (by Ehsan
+  M. Kermani) outside its HTTP server, with an HTTP/1.1 client and TLS over
+  OpenSSL 3 loaded with `dlopen`, so no C shim. `objectstore_evloop.install()`
+  opts in; a batch keeps `max_parallel` requests in flight on one thread.
+  `pixi run test-evloop` runs the whole suite on it (89 of 89 pass). Like
+  `objectstore_requests`, it is not in the conda package yet.
+
 ## 0.6.1 - 2026-12-19
 
 ## 0.6.0 - 2026-12-07
