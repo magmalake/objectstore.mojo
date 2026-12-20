@@ -23,12 +23,15 @@
  * cache while clearing the options.
  *
  * Thread safety: the "default client" and a batch's multi handle are per
- * thread (a pthread key, cleaned up when the thread exits), so threads that
- * each read — an Iceberg scan decoding files on several workers — never share
- * an easy or multi handle. What they do share goes through the share handle,
+ * thread (a pthread key), so threads that each read — an Iceberg scan decoding
+ * files on several workers — never use an easy or multi handle at the same
+ * time. When a thread exits, its handles are parked with their connections
+ * open, and the next new thread takes them over: a scan that starts a thread
+ * for every group of files keeps its connections (see thread_state).
+ * What threads do share at once goes through the share handle,
  * which locks: DNS and TLS sessions, so a new thread's first connection
- * resumes a TLS session instead of starting over. Connections themselves stay
- * with their thread: curl doesn't support sharing a connection cache between
+ * resumes a TLS session instead of starting over. Connections themselves have
+ * one thread at a time: curl doesn't support sharing a connection cache between
  * threads using it at once (CURL_LOCK_DATA_CONNECT), and doing so crashed a
  * 16-thread scan inside curl_multi_perform. A client from
  * os_http_client_new still belongs to one thread at a time.
@@ -244,10 +247,24 @@ static pthread_mutex_t g_share_locks[CURL_LOCK_DATA_LAST];
 static pthread_key_t g_thread_key;
 
 /* What each thread keeps: its default client and its batches' multi handle. */
-typedef struct {
+typedef struct os_thread_state {
     void *client; /* os_http_client */
     CURLM *multi;
+    struct os_thread_state *next; /* while parked */
 } os_thread_state;
+
+/*
+ * States of threads that have exited, most recent first, for new threads to
+ * adopt. Each is in this list or owned by one live thread, never both, and the
+ * mutex orders the old owner's last use before the new one's first. Bounded,
+ * because each can hold a batch's worth of idle sockets; past that an exiting
+ * thread closes its connections. curl itself drops a connection that the
+ * server closed, or that sat idle too long, when it next looks for one.
+ */
+#define OS_MAX_PARKED 16
+static pthread_mutex_t g_parked_lock = PTHREAD_MUTEX_INITIALIZER;
+static os_thread_state *g_parked = NULL;
+static int g_parked_n = 0;
 
 /*
  * Mojo opens this library through an OwnedDLHandle and closes it when that
@@ -282,14 +299,14 @@ static void share_unlock(CURL *h, curl_lock_data data, void *userptr) {
         pthread_mutex_unlock(&g_share_locks[data]);
 }
 
-static void thread_state_free(void *p);
+static void thread_state_park(void *p);
 
 static void global_init_once(void) {
     curl_global_init(CURL_GLOBAL_DEFAULT);
     pin_self();
     for (int i = 0; i < CURL_LOCK_DATA_LAST; i++)
         pthread_mutex_init(&g_share_locks[i], NULL);
-    pthread_key_create(&g_thread_key, thread_state_free);
+    pthread_key_create(&g_thread_key, thread_state_park);
     /*
      * Shared across every client and thread, behind the lock callbacks: a
      * resolver round trip and a TLS resumption are each worth more than a
@@ -319,10 +336,26 @@ static void ensure_global(void) { pthread_once(&g_once, global_init_once); }
 static os_thread_state *thread_state(void) {
     ensure_global();
     os_thread_state *t = (os_thread_state *)pthread_getspecific(g_thread_key);
-    if (!t) {
-        t = (os_thread_state *)calloc(1, sizeof(os_thread_state));
-        if (t) pthread_setspecific(g_thread_key, t);
+    if (t) return t;
+    pthread_mutex_lock(&g_parked_lock);
+    t = g_parked;
+    if (t) {
+        g_parked = t->next;
+        g_parked_n--;
     }
+    pthread_mutex_unlock(&g_parked_lock);
+    if (t) {
+        t->next = NULL;
+        /* The counts are this thread's, so they start at zero. */
+        os_http_client *c = (os_http_client *)t->client;
+        if (c) {
+            c->requests = 0;
+            c->connects = 0;
+        }
+    } else {
+        t = (os_thread_state *)calloc(1, sizeof(os_thread_state));
+    }
+    if (t) pthread_setspecific(g_thread_key, t);
     return t;
 }
 
@@ -359,9 +392,19 @@ void os_http_client_free(os_http_client *c) {
     client_destroy(c);
 }
 
-static void thread_state_free(void *p) {
+/* The key's destructor, on the exiting thread. */
+static void thread_state_park(void *p) {
     os_thread_state *t = (os_thread_state *)p;
     if (!t) return;
+    pthread_mutex_lock(&g_parked_lock);
+    int parked = g_parked_n < OS_MAX_PARKED;
+    if (parked) {
+        t->next = g_parked;
+        g_parked = t;
+        g_parked_n++;
+    }
+    pthread_mutex_unlock(&g_parked_lock);
+    if (parked) return;
     client_destroy((os_http_client *)t->client);
     if (t->multi) curl_multi_cleanup(t->multi);
     free(t);

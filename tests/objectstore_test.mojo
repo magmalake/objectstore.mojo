@@ -59,6 +59,7 @@ from objectstore.http import (
     HttpClient,
     RetryPolicy,
     SHARED_POOL,
+    backend_name,
     backoff_delay_ms,
     batch_stats,
     free_connection_pool,
@@ -2785,6 +2786,123 @@ def test_block_cache_threads() raises:
     assert_true(st.bytes <= cfg.max_bytes)
     assert_true(st.hits > 0)
     assert_true(st.evictions > 0)
+
+
+struct _HttpThreadCtx(Movable):
+    var url: String
+    var rounds: Int
+    var per_batch: Int
+    var seed: Int
+    var connects: Int
+    """Connections this thread's own pool opened (`pool_stats`)."""
+    var failures: Int
+
+    def __init__(
+        out self, url: String, rounds: Int, per_batch: Int, seed: Int
+    ):
+        self.url = url
+        self.rounds = rounds
+        self.per_batch = per_batch
+        self.seed = seed
+        self.connects = 0
+        self.failures = 0
+
+
+def _http_thread(arg: _OpaquePtr) -> _OpaquePtr:
+    """`rounds` of one blocking GET, then a batch, every byte checked."""
+    var ctx = Pointer[_HttpThreadCtx, MutUntrackedOrigin](
+        unsafe_from_address=Int(arg)
+    )
+    try:
+        var c = HttpClient()
+        for r in range(ctx[].rounds):
+            var at = (ctx[].seed * 131 + r * 17) % 900
+            var one = c.get(ctx[].url, List[Header](), at, at + 99)
+            if one.text() != _digits(at, 100):
+                ctx[].failures += 1
+            var reqs = List[BatchRequest]()
+            for k in range(ctx[].per_batch):
+                var lo = at + k * 1000
+                reqs.append(
+                    BatchRequest.get(ctx[].url, List[Header](), lo, lo + 99)
+                )
+            var got = c.request_many(reqs, max_parallel=ctx[].per_batch)
+            for k in range(len(got)):
+                if got[k].text() != _digits(at + k * 1000, 100):
+                    ctx[].failures += 1
+        ctx[].connects = pool_stats()[1]
+    except:
+        ctx[].failures += 1000
+    return arg
+
+
+def _run_http_threads(mut ctxs: List[_HttpThreadCtx]) raises:
+    """One thread per context, all at once, joined."""
+    var tids = List[UInt64]()
+    for t in range(len(ctxs)):
+        var tid = UInt64(0)
+        var rc = external_call[
+            "pthread_create",
+            c_int,
+            Pointer[UInt64, MutUntrackedOrigin],
+            Int,
+            def(_OpaquePtr) thin -> _OpaquePtr,
+            _OpaquePtr,
+        ](
+            Pointer[UInt64, MutUntrackedOrigin](
+                unsafe_from_address=Int(Pointer(to=tid))
+            ),
+            0,
+            _http_thread,
+            _OpaquePtr(unsafe_from_address=Int(Pointer(to=ctxs[t]))),
+        )
+        assert_equal(Int(rc), 0)
+        tids.append(tid)
+    for t in range(len(tids)):
+        _ = external_call["pthread_join", c_int, UInt64, Int](tids[t], 0)
+    for t in range(len(ctxs)):
+        assert_equal(ctxs[t].failures, 0)
+
+
+def test_http_connections_outlive_their_thread() raises:
+    """Ten threads one after another, as an overlapped scan starts one per
+    group of files: each takes over the last one's connections, for single
+    requests and for batches, instead of opening its own."""
+    var base = _http_base()
+    if base == "":
+        print("SKIP test_http_connections_outlive_their_thread: no server")
+        return
+    reset_batch_stats()
+    var singles = 0
+    for t in range(10):
+        var ctxs = List[_HttpThreadCtx]()
+        ctxs.append(_HttpThreadCtx(base + "/files/digits.txt", 1, 4, t))
+        _run_http_threads(ctxs)
+        singles += ctxs[0].connects
+    # One thread's worth, and a little slack for a connection the server
+    # closed in between. Without the hand-over: 40 and 10.
+    var opened = batch_stats()[1]
+    assert_true(opened <= 8, "batches opened " + String(opened))
+    if backend_name() == "libcurl":
+        assert_true(singles <= 3, "single requests opened " + String(singles))
+
+
+def test_http_threads_come_and_go() raises:
+    """More threads at once than the shim parks, over and over, so handles
+    change hands while others are in use: every byte must be right."""
+    var base = _http_base()
+    if base == "":
+        print("SKIP test_http_threads_come_and_go: no server")
+        return
+    for wave in range(6):
+        var ctxs = List[_HttpThreadCtx]()
+        for t in range(24):
+            ctxs.append(
+                _HttpThreadCtx(
+                    base + "/files/digits.txt", 1 + t % 3, 3, wave * 24 + t
+                )
+            )
+        _run_http_threads(ctxs)
 
 
 def _minio_cached_io(dir: String) -> FileIOResolver:

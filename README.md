@@ -265,8 +265,9 @@ Two things this needed:
   handshake per request. The shim takes a permanent `dlopen` reference to
   itself the first time it is called.
 * **Threads.** Several threads can make requests at once (shim ABI 5): the
-  process-wide pool and a batch's multi handle are per thread, cleaned up
-  when the thread exits, each with its own connections. What threads share —
+  process-wide pool and a batch's multi handle are per thread, each with its
+  own connections. When a thread exits they are parked (16 threads' worth at
+  most), and the next new thread takes them over. What threads share —
   DNS and TLS sessions — sits behind the share handle's locks, so a new
   thread's first connection resumes a TLS session. Connections aren't
   shared: curl doesn't support one connection cache in use by several
