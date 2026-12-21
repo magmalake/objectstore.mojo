@@ -74,11 +74,14 @@ name = "objectstore-mojo"
 version = "0.7.0"
 
 [package.build]
-backend = { name = "pixi-build-mojo", version = "0.*" }
+backend = { name = "pixi-build-mojo", version = "0.3.*" }
 
 [package.build.config.pkg]
 path = "src/objectstore"
 name = "objectstore"
+# pixi-build-mojo 0.3 ships a library as source by default; keep the
+# precompiled package (.mojoc) that consumers have always installed.
+format = "precompiled"
 # evloop-mojo arrives as a package in the host prefix; pixi-build-mojo does
 # not add it to the import path on its own.
 extra-args = ["-I", "$PREFIX/lib/mojo"]
