@@ -22,7 +22,7 @@ libcurl = ">=8,<9"
 objectstore-shim = { path = "shim" }
 # objectstore.aio (reads as futures) and objectstore.http_evloop (a transport):
 # magmalake/evloop.mojo, flare's reactor and futures outside its server.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
 # The HTTP tests run against a throwaway `python -m http.server`; the S3
 # tests run against MinIO. Both are driven by tests/run_tests.sh.
 python = ">=3.10,<3.14"
@@ -85,7 +85,7 @@ extra-args = ["-I", "$PREFIX/lib/mojo"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0"
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
@@ -93,4 +93,4 @@ mojo-compiler = "==1.3.0"
 [package.run-dependencies]
 mojo-compiler = "==1.3.0"
 objectstore-shim = { path = "shim" }
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "e47a1bcb9321a8086ac05dde4ba934cffafcb3a0" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "be24f3f4e8d3d86a3b1c7651b83029cf995eef30" }
