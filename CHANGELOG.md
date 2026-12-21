@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+### Changed
+
+- Builds with pixi-build-mojo 0.3, pinned to `0.3.*`. The package stays a
+  precompiled `.mojoc` (`pkg.format = "precompiled"`); 0.3 would otherwise
+  ship the sources as a noarch package and reject `pkg.extra-args`.
+- Pins evloop-mojo 0.1.1.
+
 ## 0.7.0 - 2026-12-21
 
 - objectstore depends on [evloop](https://github.com/magmalake/evloop.mojo):
