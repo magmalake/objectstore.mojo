@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.7.0 - 2026-12-21
+
 - objectstore depends on [evloop](https://github.com/magmalake/evloop.mojo):
   [flare](https://github.com/ehsanmok/flare)'s reactor and poll-based futures
   (by Ehsan M. Kermani) outside its HTTP server, with an HTTP/1.1 client and
