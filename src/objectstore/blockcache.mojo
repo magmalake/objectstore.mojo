@@ -363,19 +363,21 @@ def _new_registry() -> _Registry:
 comptime _REGISTRY = _Global["objectstore_block_caches", _new_registry]
 
 
-def _spin_lock(p: Pointer[Int64, MutUntrackedOrigin]):
+def _spin_lock(p: Pointer[Int64, MutUnsafeUntrackedOrigin]):
     while True:
         var expected = Int64(0)
         if Atomic[Int64].compare_exchange(p, expected, Int64(1)):
             return
 
 
-def _spin_unlock(p: Pointer[Int64, MutUntrackedOrigin]):
+def _spin_unlock(p: Pointer[Int64, MutUnsafeUntrackedOrigin]):
     Atomic[Int64].store(p, Int64(0))
 
 
-def _state_at(address: Int) -> Pointer[_State, MutUntrackedOrigin]:
-    return Pointer[_State, MutUntrackedOrigin](unsafe_from_address=address)
+def _state_at(address: Int) -> Pointer[_State, MutUnsafeUntrackedOrigin]:
+    return Pointer[_State, MutUnsafeUntrackedOrigin](
+        unsafe_from_address=address
+    )
 
 
 # ---------------------------------------------------------------------------
@@ -975,7 +977,7 @@ struct BlockCache(Copyable, Movable):
             var d = String(dir.removesuffix("/"))
             dir = d^
         var reg = _REGISTRY.get_or_create_ptr()
-        var lock = Pointer[Int64, MutUntrackedOrigin](to=reg[].lock)
+        var lock = Pointer[Int64, MutUnsafeUntrackedOrigin](to=reg[].lock)
         _spin_lock(lock)
         var addr = 0
         for k in range(len(reg[].directories)):
@@ -1024,7 +1026,7 @@ struct BlockCache(Copyable, Movable):
         owned[].min_free = config.min_free_bytes
         _scan(owned[], addr)
         var reg = _REGISTRY.get_or_create_ptr()
-        var lock = Pointer[Int64, MutUntrackedOrigin](to=reg[].lock)
+        var lock = Pointer[Int64, MutUnsafeUntrackedOrigin](to=reg[].lock)
         _spin_lock(lock)
         # Registered under a name no directory has, so it is kept alive but
         # never found by `open`.
@@ -1035,7 +1037,7 @@ struct BlockCache(Copyable, Movable):
         cache._configure(config)
         return cache^
 
-    def _state(self) -> Pointer[_State, MutUntrackedOrigin]:
+    def _state(self) -> Pointer[_State, MutUnsafeUntrackedOrigin]:
         return _state_at(self._addr)
 
     def _configure(self, config: BlockCacheConfig):
@@ -1051,11 +1053,13 @@ struct BlockCache(Copyable, Movable):
         self._unlock()
 
     def _lock(self):
-        _spin_lock(Pointer[Int64, MutUntrackedOrigin](to=self._state()[].lock))
+        _spin_lock(
+            Pointer[Int64, MutUnsafeUntrackedOrigin](to=self._state()[].lock)
+        )
 
     def _unlock(self):
         _spin_unlock(
-            Pointer[Int64, MutUntrackedOrigin](to=self._state()[].lock)
+            Pointer[Int64, MutUnsafeUntrackedOrigin](to=self._state()[].lock)
         )
 
     # ── introspection ──────────────────────────────────────────────────────
