@@ -534,7 +534,7 @@ struct S3Client(Copyable, Movable):
         bucket: String,
         key: String,
         params: List[QueryParam] = List[QueryParam](),
-        body: Span[UInt8, _] = Span[UInt8, ImmUntrackedOrigin](),
+        body: Span[UInt8, _] = Span[UInt8, ImmUnsafeUntrackedOrigin](),
         extra_headers: List[Header] = List[Header](),
         range_start: Int = -1,
         range_end: Int = -1,
@@ -573,7 +573,7 @@ struct S3Client(Copyable, Movable):
             bucket,
             key,
             List[QueryParam](),
-            Span[UInt8, ImmUntrackedOrigin](),
+            Span[UInt8, ImmUnsafeUntrackedOrigin](),
             List[Header](),
             range_start,
             range_end,
@@ -605,7 +605,7 @@ struct S3Client(Copyable, Movable):
             bucket,
             key,
             List[QueryParam](),
-            Span[UInt8, ImmUntrackedOrigin](),
+            Span[UInt8, ImmUnsafeUntrackedOrigin](),
             [suffix_range_header(n)],
         )
         if not r.ok() and r.status != 416:
@@ -795,7 +795,7 @@ struct S3Client(Copyable, Movable):
             bucket,
             key,
             params,
-            Span[UInt8, ImmUntrackedOrigin](),
+            Span[UInt8, ImmUnsafeUntrackedOrigin](),
             extra,
         )
         if not r.ok():

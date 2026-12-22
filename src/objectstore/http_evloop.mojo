@@ -212,11 +212,11 @@ def _request(
 ) raises -> Response:
     var body = List[UInt8]()
     if body_len > 0:
-        var p = Pointer[UInt8, ImmUntrackedOrigin](
+        var p = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=body_addr
         )
         body.extend(
-            Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=p, length=body_len)
+            Span[UInt8, ImmUnsafeUntrackedOrigin](unsafe_ptr=p, length=body_len)
         )
     if pool != SHARED_POOL:
         _lock()

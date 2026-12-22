@@ -30,7 +30,7 @@ costs hundreds of microseconds), so it runs once; flare, which still opens
 some of its shims per call, runs it per call.
 """
 
-from std.ffi import DEFAULT_RTLD, OwnedDLHandle, external_call
+from std.ffi import default_rtld, OwnedDLHandle, external_call
 from std.os import getenv
 from std.os.path import dirname, exists, realpath
 from std.sys import CompilationTarget
@@ -97,7 +97,7 @@ def find_library(file: String) -> String:
 
 
 def open_library(
-    tin: StaticString, file: String, flags: Int = DEFAULT_RTLD
+    tin: StaticString, file: String, flags: Int = default_rtld
 ) raises -> OwnedDLHandle:
     """`dlopen` the first of `library_candidates(file)` that loads.
 

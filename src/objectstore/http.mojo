@@ -133,7 +133,7 @@ def install_backend(var backend: HttpBackend) raises:
     _BACKEND.get_or_create_ptr()[].backend = backend^
 
 
-def _backend() raises -> ref[MutUntrackedOrigin] Optional[HttpBackend]:
+def _backend() raises -> ref[MutUnsafeUntrackedOrigin] Optional[HttpBackend]:
     # Works around a crash in Mojo 1.3.0.dev2026111805: a program whose first
     # use of `Optional[HttpBackend]` comes before any use of
     # `List[Optional[Response]]` (the return type of `BatchFn`) segfaults the
@@ -185,7 +185,7 @@ worker threads.
 """
 
 
-def _lib() raises -> ref[MutUntrackedOrigin] OwnedDLHandle:
+def _lib() raises -> ref[MutUnsafeUntrackedOrigin] OwnedDLHandle:
     """The cached handle, borrowed. Never destroy the referent.
 
     Raises:
@@ -215,7 +215,7 @@ def _cstr(s: String) -> List[UInt8]:
 def _read_cstring(addr: Int) -> String:
     if addr == 0:
         return String("")
-    var p = Pointer[UInt8, ImmUntrackedOrigin](unsafe_from_address=addr)
+    var p = Pointer[UInt8, ImmUnsafeUntrackedOrigin](unsafe_from_address=addr)
     return String(unsafe_from_utf8_ptr=p)
 
 
@@ -778,10 +778,12 @@ def _take_response(
     var n = Int(body_len_fn(res))
     var out = List[UInt8](capacity=n if n > 0 else 1)
     if n > 0:
-        var src = Pointer[UInt8, ImmUntrackedOrigin](
+        var src = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
             unsafe_from_address=Int(body_fn(res))
         )
-        out.extend(Span[UInt8, ImmUntrackedOrigin](unsafe_ptr=src, length=n))
+        out.extend(
+            Span[UInt8, ImmUnsafeUntrackedOrigin](unsafe_ptr=src, length=n)
+        )
     _ = free_fn(res)
 
     return Response(status, parse_headers(raw_headers), out^)
@@ -961,7 +963,7 @@ struct HttpClient(Copyable, Movable):
         method: String,
         url: String,
         headers: List[Header] = List[Header](),
-        body: Span[UInt8, _] = Span[UInt8, ImmUntrackedOrigin](),
+        body: Span[UInt8, _] = Span[UInt8, ImmUnsafeUntrackedOrigin](),
         range_start: Int = -1,
         range_end: Int = -1,
     ) raises -> Response:
@@ -1077,7 +1079,7 @@ struct HttpClient(Copyable, Movable):
                         r.method,
                         r.url,
                         r.headers,
-                        Span[UInt8, ImmUntrackedOrigin](),
+                        Span[UInt8, ImmUnsafeUntrackedOrigin](),
                         r.range_start,
                         r.range_end,
                     )
@@ -1109,7 +1111,7 @@ struct HttpClient(Copyable, Movable):
                         r.method,
                         r.url,
                         r.headers,
-                        Span[UInt8, ImmUntrackedOrigin](),
+                        Span[UInt8, ImmUnsafeUntrackedOrigin](),
                         r.range_start,
                         r.range_end,
                     )
@@ -1129,7 +1131,7 @@ struct HttpClient(Copyable, Movable):
             "GET",
             url,
             headers,
-            Span[UInt8, ImmUntrackedOrigin](),
+            Span[UInt8, ImmUnsafeUntrackedOrigin](),
             range_start,
             range_end,
         )

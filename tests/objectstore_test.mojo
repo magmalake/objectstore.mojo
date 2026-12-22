@@ -289,7 +289,7 @@ def test_sha256_matches_openssl() raises:
         print("SKIP test_sha256_matches_openssl: no libcrypto in CONDA_PREFIX")
         return
     var lib = OwnedDLHandle(path)
-    var f = lib.get_function[Pointer[UInt8, MutUntrackedOrigin]]("SHA256")
+    var f = lib.get_function[Pointer[UInt8, MutUnsafeUntrackedOrigin]]("SHA256")
     var rng = UInt32(0xC0FFEE11)
     var buf = _random_bytes(rng, 10240)
     var out = List[UInt8](length=32, fill=0)
@@ -696,7 +696,7 @@ def test_http_body_requests_add_no_content_type() raises:
         )
         # An empty body goes through the same POSTFIELDS path.
         var empty = c.request(
-            m, base + "/headers/x", none, Span[UInt8, ImmUntrackedOrigin]()
+            m, base + "/headers/x", none, Span[UInt8, ImmUnsafeUntrackedOrigin]()
         )
         assert_true("content-type" not in _received_headers(empty.text()))
 
@@ -1759,7 +1759,7 @@ def test_s3_sends_only_signed_headers() raises:
         bucket,
         String("k"),
         create,
-        Span[UInt8, ImmUntrackedOrigin](),
+        Span[UInt8, ImmUnsafeUntrackedOrigin](),
         none,
     )
     _assert_only_signed_headers(r.text(), "CreateMultipartUpload")
@@ -2544,10 +2544,10 @@ struct _CountingSource(BlockSource, Copyable, Movable):
     var log_addr: Int
 
     def read_ranges(self, ranges: List[ByteRange]) raises -> List[List[UInt8]]:
-        var log = Pointer[_SourceLog, MutUntrackedOrigin](
+        var log = Pointer[_SourceLog, MutUnsafeUntrackedOrigin](
             unsafe_from_address=self.log_addr
         )
-        var lock = Pointer[Int64, MutUntrackedOrigin](to=log[].lock)
+        var lock = Pointer[Int64, MutUnsafeUntrackedOrigin](to=log[].lock)
         while True:
             var expected = Int64(0)
             if Atomic[Int64].compare_exchange(lock, expected, Int64(1)):
@@ -2809,11 +2809,11 @@ struct _ThreadCtx(Movable):
     var failures: Int
 
 
-comptime _OpaquePtr = Pointer[UInt8, MutUntrackedOrigin]
+comptime _OpaquePtr = Pointer[UInt8, MutUnsafeUntrackedOrigin]
 
 
 def _reader_thread(arg: _OpaquePtr) -> _OpaquePtr:
-    var ctx = Pointer[_ThreadCtx, MutUntrackedOrigin](
+    var ctx = Pointer[_ThreadCtx, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(arg)
     )
     try:
@@ -2868,12 +2868,12 @@ def test_block_cache_threads() raises:
         var rc = external_call[
             "pthread_create",
             c_int,
-            Pointer[UInt64, MutUntrackedOrigin],
+            Pointer[UInt64, MutUnsafeUntrackedOrigin],
             Int,
             def(_OpaquePtr) thin -> _OpaquePtr,
             _OpaquePtr,
         ](
-            Pointer[UInt64, MutUntrackedOrigin](
+            Pointer[UInt64, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=tid))
             ),
             0,
@@ -2914,7 +2914,7 @@ struct _HttpThreadCtx(Movable):
 
 def _http_thread(arg: _OpaquePtr) -> _OpaquePtr:
     """`rounds` of one blocking GET, then a batch, every byte checked."""
-    var ctx = Pointer[_HttpThreadCtx, MutUntrackedOrigin](
+    var ctx = Pointer[_HttpThreadCtx, MutUnsafeUntrackedOrigin](
         unsafe_from_address=Int(arg)
     )
     try:
@@ -2948,12 +2948,12 @@ def _run_http_threads(mut ctxs: List[_HttpThreadCtx]) raises:
         var rc = external_call[
             "pthread_create",
             c_int,
-            Pointer[UInt64, MutUntrackedOrigin],
+            Pointer[UInt64, MutUnsafeUntrackedOrigin],
             Int,
             def(_OpaquePtr) thin -> _OpaquePtr,
             _OpaquePtr,
         ](
-            Pointer[UInt64, MutUntrackedOrigin](
+            Pointer[UInt64, MutUnsafeUntrackedOrigin](
                 unsafe_from_address=Int(Pointer(to=tid))
             ),
             0,
