@@ -182,6 +182,12 @@ OBJECTSTORE_READ_MEMORY=1 ./build/objectstore-test || STATUS=1
 echo "== several processes sharing one block cache directory"
 python tests/block_cache_procs.py ./build/objectstore-test "$WORK/procs" || STATUS=1
 
+# The same with each process in a PID namespace of its own, as in containers
+# that mount one cache directory (Linux only).
+echo "== several PID namespaces sharing one block cache directory"
+python tests/block_cache_procs.py ./build/objectstore-test "$WORK/procs-ns" \
+    --pid-namespaces || STATUS=1
+
 # The same suite over objectstore.http_evloop (`pixi run test-evloop`):
 # evloop is flare's reactor and futures with an HTTP/1.1 client and TLS over
 # dlopen'd OpenSSL, and a batch's requests are in flight together on one
