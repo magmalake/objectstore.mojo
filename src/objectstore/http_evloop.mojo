@@ -1,4 +1,4 @@
-"""objectstore's HTTP transport over evloop (magmalake/evloop.mojo), no C shim.
+"""The HTTP transport over evloop (magmalake/evloop.mojo), no C shim.
 
 libcurl stays the default; a program opts in with one call before its first
 request:

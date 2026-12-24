@@ -2,6 +2,10 @@
 
 ## Unreleased
 
+### Changed
+
+- Builds without compiler warnings: two doc strings reworded.
+
 ## 0.7.1 - 2026-12-21
 
 ### Changed

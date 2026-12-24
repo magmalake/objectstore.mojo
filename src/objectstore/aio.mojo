@@ -136,7 +136,7 @@ def evloop_request(
     range_start: Int,
     range_end: Int,
 ) raises -> HttpRequest:
-    """objectstore's request shape as an evloop `HttpRequest`."""
+    """The library's request shape as an evloop `HttpRequest`."""
     var hs = List[EHeader]()
     for k in range(len(headers)):
         hs.append(EHeader(headers[k].name, headers[k].value))
