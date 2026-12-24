@@ -522,6 +522,11 @@ and other network filesystems do not promise.
 - **Leftovers.** A temporary file is deleted when its writer has died (its
   `.procs` lock is free), at the next open or pass of any process, as is
   the `.procs` file of a dead process.
+- **Containers.** The processes may be in different PID namespaces, so
+  containers on one host can mount the same directory: nothing depends on a
+  process ID, and the kernel answers `flock` the same way in all of them.
+  They must share a kernel (not separate VMs) and run as the same user, who
+  owns the directory's files.
 - **Alone, nothing changes.** A process with the directory to itself skips
   the listing and the disk lookups; it checks it is still alone with one
   `stat` of `.procs/` per pass and at most once a second on a miss.
