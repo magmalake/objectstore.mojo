@@ -72,6 +72,11 @@ format-check = { cmd = "mojo format src tests bench && git diff --exit-code -- s
 [package]
 name = "objectstore-mojo"
 version = "0.7.3"
+description = "Storage and HTTP layer for magmalake: FileIO over local files, HTTP(S) range reads and S3 (SigV4, vended credentials, presigned URLs)."
+homepage = "https://magmalake.dev"
+repository = "https://github.com/magmalake/objectstore.mojo"
+license = "Apache-2.0"
+license-file = "LICENSE"
 
 [package.build]
 backend = { name = "pixi-build-mojo", version = "0.3.*" }
