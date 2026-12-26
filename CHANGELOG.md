@@ -7,8 +7,8 @@
 - libcurl and the C shim are gone; the evloop transport is the only built-in
   one. Removed: the `objectstore-shim` package, `curl_version`, `shim_abi`,
   `header_blob` and `parse_headers`.
-- `http_proxy`, `https_proxy` and `all_proxy` are no longer used. A request that
-  fails while one applies says so.
+- Proxies are no longer supported: `http_proxy`, `https_proxy`, `all_proxy` and
+  `no_proxy` have no effect. A request that fails while one applies says so.
 - URLs with `user:password@` are refused.
 - `pool_stats()` counts every thread's requests, not only the caller's.
 

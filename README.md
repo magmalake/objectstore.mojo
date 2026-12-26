@@ -52,9 +52,10 @@ paths, or `SSL_CERT_FILE` / `SSL_CERT_DIR` when set.
 
 What it doesn't do:
 
-* **Proxies.** `http_proxy`, `https_proxy` and `all_proxy` are ignored: every
-  request connects directly. One that fails while such a variable applies to
-  it names the variable in its error.
+* **Proxies.** They are not supported: `http_proxy`, `https_proxy`, `all_proxy`
+  and `no_proxy` have no effect, and every request connects directly. Where S3
+  is reachable only through a proxy, objectstore can't be used. A request that
+  fails while such a variable applies to it names the variable in its error.
 * **`user:password@` in a URL.** It is refused; send an `Authorization` header.
 * **An early answer to a large upload.** The whole body is sent before the
   response is read, so a server that rejects a `PUT` and closes the connection
