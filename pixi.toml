@@ -2,7 +2,7 @@
 authors = ["Marius S <39998+winding-lines@users.noreply.github.com>"]
 channels = ["https://conda.modular.com/max", "conda-forge"]
 name = "objectstore.mojo"
-version = "0.7.3"
+version = "0.8.0"
 description = "Storage and HTTP layer for magmalake: FileIO over local files, HTTP(S) range reads and S3 (SigV4, vended credentials, presigned URLs)."
 preview = ["pixi-build"]
 platforms = ["osx-arm64", "linux-64"]
@@ -19,7 +19,7 @@ mojo = "==1.3.0"
 # The HTTP transport and objectstore.aio (reads as futures): magmalake/evloop.mojo,
 # flare's reactor and futures outside its server. Its package brings openssl,
 # which it loads at run time for TLS, and with it the CA bundle.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "1c061934a4282cbb0900c00eefc15b0ee04f29d4" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }
 # The HTTP tests run against a throwaway `python -m http.server`; the S3
 # tests run against MinIO. Both are driven by tests/run_tests.sh.
 python = ">=3.10,<3.14"
@@ -64,7 +64,7 @@ format-check = { cmd = "mojo format src tests bench && git diff --exit-code -- s
 # `from objectstore import …`.
 [package]
 name = "objectstore-mojo"
-version = "0.7.3"
+version = "0.8.0"
 description = "Storage and HTTP layer for magmalake: FileIO over local files, HTTP(S) range reads and S3 (SigV4, vended credentials, presigned URLs)."
 homepage = "https://magmalake.dev"
 repository = "https://github.com/magmalake/objectstore.mojo"
@@ -86,7 +86,7 @@ extra-args = ["-I", "$PREFIX/lib/mojo"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0"
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "1c061934a4282cbb0900c00eefc15b0ee04f29d4" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
@@ -94,4 +94,4 @@ mojo-compiler = "==1.3.0"
 [package.run-dependencies]
 mojo-compiler = "==1.3.0"
 # Brings openssl (3.x) and its CA bundle as run dependencies of its own.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "1c061934a4282cbb0900c00eefc15b0ee04f29d4" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }

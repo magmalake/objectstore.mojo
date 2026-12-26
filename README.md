@@ -57,12 +57,6 @@ What it doesn't do:
   is reachable only through a proxy, objectstore can't be used. A request that
   fails while such a variable applies to it names the variable in its error.
 * **`user:password@` in a URL.** It is refused; send an `Authorization` header.
-* **An early answer to a large upload.** The whole body is sent before the
-  response is read, so a server that rejects a `PUT` and closes the connection
-  midway (MinIO does, on a bad signature) shows up as a broken pipe, not as
-  its 403.
-* **Skipping a dead address.** A name with several addresses falls through
-  one that refuses the connection, not one that never answers.
 * **HTTP/2.** A batch wants a connection per request anyway.
 
 A program can bring its own transport with `install_backend`.

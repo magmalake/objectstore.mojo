@@ -64,7 +64,7 @@ jobs:
       - name: Use the Mojo Forge packages
         run: |
           python3 - <<'PY'
-          import os, re, urllib.request
+          import re, urllib.request
           s = open("pixi.toml").read()
           old = '\n[package]\nname = "objectstore-mojo"\n'
           assert s.count(old) == 1
@@ -97,15 +97,6 @@ jobs:
           s, n = re.subn(r"(?m)^channels = \[", 'channels = ["https://forge.mojolang.org", ', s, count=1)
           assert n == 1, "channels"
           open("pixi.toml", "w").write(s)
-
-          # The C shim, while there is one, is a package of its own; this
-          # publishes both together.
-          shim = "shim/pixi.toml"
-          for path in ("pixi.toml", shim) if os.path.exists(shim) else ():
-              s = open(path).read()
-              s, n = re.subn(r"(?m)^\[package\]$", "[package]\npublish = true", s)
-              assert n == 1, path
-              open(path, "w").write(s)
           PY
 
       - name: Build and publish

@@ -2,6 +2,8 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-26
+
 ### Breaking
 
 - libcurl and the C shim are gone; the evloop transport is the only built-in
@@ -18,6 +20,7 @@
   `install_backend` was called before it. `backend_name()` answers `evloop`.
 - `backend_version()` replaces `curl_version()`.
 - `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
+- Pins evloop-mojo 0.1.3.
 
 ### Fixed
 
