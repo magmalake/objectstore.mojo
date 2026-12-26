@@ -2,7 +2,7 @@
 authors = ["Marius S <39998+winding-lines@users.noreply.github.com>"]
 channels = ["https://conda.modular.com/max", "conda-forge"]
 name = "objectstore.mojo"
-version = "0.7.3"
+version = "0.8.0"
 description = "Storage and HTTP layer for magmalake: FileIO over local files, HTTP(S) range reads and S3 (SigV4, vended credentials, presigned URLs)."
 preview = ["pixi-build"]
 platforms = ["osx-arm64", "linux-64"]
@@ -16,13 +16,10 @@ platforms = ["osx-arm64", "linux-64"]
 # version.
 [dependencies]
 mojo = "==1.3.0"
-# libcurl brings TLS + a CA bundle; the C shim (shim/) wraps it in a
-# non-variadic surface and installs lib/libobjectstoremojo.so into the env.
-libcurl = ">=8,<9"
-objectstore-shim = { path = "shim" }
-# objectstore.aio (reads as futures) and objectstore.http_evloop (a transport):
-# magmalake/evloop.mojo, flare's reactor and futures outside its server.
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "1c061934a4282cbb0900c00eefc15b0ee04f29d4" }
+# The HTTP transport and objectstore.aio (reads as futures): magmalake/evloop.mojo,
+# flare's reactor and futures outside its server. Its package brings openssl,
+# which it loads at run time for TLS, and with it the CA bundle.
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }
 # The HTTP tests run against a throwaway `python -m http.server`; the S3
 # tests run against MinIO. Both are driven by tests/run_tests.sh.
 python = ">=3.10,<3.14"
@@ -49,11 +46,7 @@ minio-server = ">=2025.10.15"
 [tasks]
 # Builds the test binary, spawns the local HTTP server (and MinIO/moto when
 # available), runs everything, tears the servers down. See tests/run_tests.sh.
-# The dlopen test runs twice, the second time with CONDA_PREFIX unset: the
-# shim must then be found through the binary's rpath, as from a plain shell.
-test = { cmd = "bash tests/run_tests.sh && mojo build tests/dlopen_test.mojo -I src -o build/dlopen-test && ./build/dlopen-test && env -u CONDA_PREFIX ./build/dlopen-test" }
-# The same tests twice: on libcurl, then on objectstore.http_evloop.
-test-evloop = { cmd = "OBJECTSTORE_EVLOOP=1 bash tests/run_tests.sh" }
+test = { cmd = "bash tests/run_tests.sh" }
 # Tests plus a CLI build, so a broken CLI fails CI too.
 check = { depends-on = ["test", "cli"] }
 cli = { cmd = "mkdir -p build && mojo build src/main.mojo -I src -o build/objectstore-mojo" }
@@ -71,7 +64,7 @@ format-check = { cmd = "mojo format src tests bench && git diff --exit-code -- s
 # `from objectstore import …`.
 [package]
 name = "objectstore-mojo"
-version = "0.7.3"
+version = "0.8.0"
 description = "Storage and HTTP layer for magmalake: FileIO over local files, HTTP(S) range reads and S3 (SigV4, vended credentials, presigned URLs)."
 homepage = "https://magmalake.dev"
 repository = "https://github.com/magmalake/objectstore.mojo"
@@ -93,12 +86,12 @@ extra-args = ["-I", "$PREFIX/lib/mojo"]
 
 [package.host-dependencies]
 mojo-compiler = "==1.3.0"
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "1c061934a4282cbb0900c00eefc15b0ee04f29d4" }
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }
 
 [package.build-dependencies]
 mojo-compiler = "==1.3.0"
 
 [package.run-dependencies]
 mojo-compiler = "==1.3.0"
-objectstore-shim = { path = "shim" }
-evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "1c061934a4282cbb0900c00eefc15b0ee04f29d4" }
+# Brings openssl (3.x) and its CA bundle as run dependencies of its own.
+evloop-mojo = { git = "https://github.com/magmalake/evloop.mojo", rev = "980207c3901d2261c452c37638881ab135efcd7e" }

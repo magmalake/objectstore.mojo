@@ -18,7 +18,8 @@ checked out next to this repo:
         -I ../threads.mojo/src -I ../threads.mojo/compat -o build/bench-http-backends
 
 To compare another transport, call its `install_backend` first in `main`.
-Over HTTPS libcurl trusts its own CA bundle.
+Over HTTPS the certificate is checked against OpenSSL's default CA paths
+(`SSL_CERT_FILE` overrides them).
 """
 
 from std.os import getenv

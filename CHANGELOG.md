@@ -2,6 +2,32 @@
 
 ## Unreleased
 
+## 0.8.0 - 2026-12-26
+
+### Breaking
+
+- libcurl and the C shim are gone; the evloop transport is the only built-in
+  one. Removed: the `objectstore-shim` package, `curl_version`, `shim_abi`,
+  `header_blob` and `parse_headers`.
+- Proxies are no longer supported: `http_proxy`, `https_proxy`, `all_proxy` and
+  `no_proxy` have no effect. A request that fails while one applies says so.
+- URLs with `user:password@` are refused.
+- `pool_stats()` counts every thread's requests, not only the caller's.
+
+### Changed
+
+- `http_evloop.install()` is no longer needed and does nothing unless
+  `install_backend` was called before it. `backend_name()` answers `evloop`.
+- `backend_version()` replaces `curl_version()`.
+- `SSL_CERT_FILE` and `SSL_CERT_DIR` are honoured.
+- Pins evloop-mojo 0.1.3.
+
+### Fixed
+
+- On evloop: redirects to another origin drop `Authorization`, `Cookie` and
+  `X-Amz-Security-Token`, `timeout_ms` covers the whole redirect chain, and
+  private pools respect `verify_tls=False`.
+
 ## 0.7.3 - 2026-12-25
 
 ### Changed

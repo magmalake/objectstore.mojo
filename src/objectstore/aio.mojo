@@ -15,8 +15,8 @@ var chunks = block_on(ReadRangesMany(resolver, locations, ranges))
 coalescing, the same signed S3 requests, the same answers. Its requests go
 over evloop (https://github.com/magmalake/evloop.mojo, flare's reactor and
 futures by Ehsan M. Kermani, with an HTTP/1.1 client and TLS over dlopen'd
-OpenSSL 3), whatever transport the synchronous API uses, with
-`max_parallel` in flight. Each request is retried on its own under the
+OpenSSL 3), even when `install_backend` gave the synchronous API another
+transport, with `max_parallel` in flight. Each request is retried on its own under the
 client's `RetryPolicy`, with the same backoff, while the others carry on.
 
 Files that are not on S3, and every file when the block cache is on, are
@@ -24,24 +24,15 @@ read synchronously the first time the future is polled (local files are
 fast; HTTP, GCS and Azure reads block the executor's thread meanwhile).
 
 Connections come from a process-wide free list of evloop `HttpPool`s,
-shared with the `objectstore.http_evloop` transport: a future takes one when it
+shared with `objectstore.http`: a future takes one when it
 is made and puts it back when it is dropped, so threads never share one.
 """
 
-from std.atomic import Atomic
-from std.ffi import _Global
-
 from evloop import JoinAll, Sleep, Timeout
 from evloop.future import Context, Future, Poll
-from evloop.http import (
-    Header as EHeader,
-    HttpCall,
-    HttpPool,
-    HttpRequest,
-    HttpResponse,
-)
-from evloop.tls import TlsConnector
+from evloop.http import HttpCall, HttpPool, Url
 
+from ._transport import PooledHttp, checkin_pool, checkout_pool, proxy_note
 from .fileio import AnyInputFile, FileIOResolver, BACKEND_S3
 from .http import (
     DEFAULT_MAX_PARALLEL,
@@ -51,110 +42,13 @@ from .http import (
     Response,
     RetryPolicy,
     backoff_delay_ms,
+    evloop_request,
+    from_evloop,
     retryable_status,
     s3_retryable_error,
 )
 from .ranges import ByteRange, CoalescedPlan, plan_ranges
 from .s3 import S3Client, s3_error_message
-
-
-# ── Pooled connections ───────────────────────────────────────────────────────
-
-
-struct PooledHttp(Movable):
-    """An evloop `HttpPool` on loan from the free list (`checkout_pool`)."""
-
-    var pool: HttpPool
-    var verify: Bool
-
-    def __init__(out self, verify: Bool) raises:
-        self.verify = verify
-        if verify:
-            self.pool = HttpPool()
-        else:
-            self.pool = HttpPool(tls=TlsConnector(verify=False))
-
-
-struct _Pools(Movable):
-    var lock: Int64
-    var free: List[PooledHttp]
-
-    def __init__(out self):
-        self.lock = 0
-        self.free = List[PooledHttp]()
-
-
-def _new_pools() -> _Pools:
-    return _Pools()
-
-
-comptime _POOLS = _Global["objectstore_aio_pools", _new_pools]
-
-
-def _lock() raises:
-    var st = _POOLS.get_or_create_ptr()
-    while True:
-        var expected = Int64(0)
-        if Atomic[Int64].compare_exchange(
-            Pointer(to=st[].lock), expected, Int64(1)
-        ):
-            return
-
-
-def _unlock() raises:
-    Atomic[Int64].store(Pointer(to=_POOLS.get_or_create_ptr()[].lock), Int64(0))
-
-
-def checkout_pool(verify: Bool) raises -> PooledHttp:
-    """A pooled `HttpPool` with this TLS setting, or a new one. Use it on one thread, then `checkin_pool` it.
-    """
-    _lock()
-    ref st = _POOLS.get_or_create_ptr()[]
-    for k in range(len(st.free) - 1, -1, -1):
-        if st.free[k].verify == verify:
-            var p = st.free.pop(k)
-            _unlock()
-            return p^
-    _unlock()
-    return PooledHttp(verify)
-
-
-def checkin_pool(var p: PooledHttp) raises:
-    _lock()
-    _POOLS.get_or_create_ptr()[].free.append(p^)
-    _unlock()
-
-
-# ── Conversions ──────────────────────────────────────────────────────────────
-
-
-def evloop_request(
-    method: String,
-    url: String,
-    headers: List[Header],
-    var body: List[UInt8],
-    range_start: Int,
-    range_end: Int,
-) raises -> HttpRequest:
-    """The library's request shape as an evloop `HttpRequest`."""
-    var hs = List[EHeader]()
-    for k in range(len(headers)):
-        hs.append(EHeader(headers[k].name, headers[k].value))
-    if range_start >= 0:
-        var r = "bytes=" + String(range_start) + "-"
-        if range_end >= 0:
-            r += String(range_end)
-        hs.append(EHeader("Range", r))
-    return HttpRequest(method, url, hs^, body^)
-
-
-def from_evloop(var resp: HttpResponse) -> Response:
-    var hs = List[Header]()
-    for k in range(len(resp.headers)):
-        hs.append(Header(resp.headers[k].name, resp.headers[k].value))
-    var body = List[UInt8]()
-    swap(body, resp.body)
-    return Response(resp.status, hs^, body^)
 
 
 # ── One request, retried ─────────────────────────────────────────────────────
@@ -244,6 +138,7 @@ struct RetryingCall(Future):
                         + self._req.url
                         + " failed: "
                         + String(e)
+                        + proxy_note(Url(self._req.url))
                     )
                 self._back_off()
 
@@ -376,7 +271,11 @@ struct ReadRangesMany(Future):
         for k in range(len(got)):
             # As S3Client.get_many_responses: 412 and 416 are the
             # assembler's to judge.
-            if not got[k].ok() and got[k].status != 412 and got[k].status != 416:
+            if (
+                not got[k].ok()
+                and got[k].status != 412
+                and got[k].status != 416
+            ):
                 raise Error(
                     "s3: GET "
                     + self._what[k]
@@ -387,7 +286,10 @@ struct ReadRangesMany(Future):
                 )
         for i in range(len(self._on_s3)):
             self._out[self._on_s3[i]] = self._inputs[i]._s3_assemble(
-                self._plans[i], self._ranges[self._on_s3[i]], got, self._first[i]
+                self._plans[i],
+                self._ranges[self._on_s3[i]],
+                got,
+                self._first[i],
             )
         return Poll.ready()
 

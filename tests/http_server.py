@@ -22,6 +22,7 @@ Routes:
   /slow?ms=N      sleeps N milliseconds first (timeout tests)
   /noclen         a chunked response, so Content-Length is absent
   /bigchunked/<n> n bytes of 'x', chunked in 1 MiB chunks (no Content-Length)
+  /redirect/<code>?to=URL  answers with that status and URL as the Location
   /attempts/reset forgets the /flaky/ counts
   /ports          "count=N": distinct client ports seen since the last reset,
                   which is how the connection-reuse test observes that N
@@ -33,6 +34,7 @@ Routes:
 import email.utils
 import os
 import re
+import socket
 import sys
 import threading
 import time
@@ -159,6 +161,15 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/status/"):
             code = int(path.rsplit("/", 1)[1])
             return self._send(code, b'{"error":"status %d"}' % code, "application/json")
+
+        if path.startswith("/redirect/"):
+            n = int(self.headers.get("Content-Length") or 0)
+            if n:
+                self.rfile.read(n)
+            to = self.path.partition("?to=")[2]
+            return self._send(
+                int(path.rsplit("/", 1)[1]), b"moved", "text/plain", {"Location": to}
+            )
 
         if path == "/noclen":
             self.send_response(200)
@@ -317,8 +328,13 @@ class Server(ThreadingHTTPServer):
 
 
 def main():
-    server = Server(("127.0.0.1", 0), Handler)
-    print("http://127.0.0.1:%d" % server.server_address[1], flush=True)
+    if len(sys.argv) > 2 and sys.argv[2] == "--ipv6":
+        Server.address_family = socket.AF_INET6
+        server = Server(("::1", 0), Handler)
+        print("http://[::1]:%d" % server.server_address[1], flush=True)
+    else:
+        server = Server(("127.0.0.1", 0), Handler)
+        print("http://127.0.0.1:%d" % server.server_address[1], flush=True)
     threading.Thread(target=server.serve_forever, daemon=True).start()
     try:
         while True:

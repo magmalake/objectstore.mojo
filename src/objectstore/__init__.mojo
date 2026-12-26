@@ -2,8 +2,7 @@
 
     from objectstore import FileIOResolver, HttpClient, S3Client
 
-Modules: `http` (a libcurl-backed client, because no Mojo HTTP package
-resolves from conda), `crypto` (SHA-256/HMAC, because nothing provides them
+Modules: `http` (an HTTP/1.1 client over evloop, TLS through OpenSSL 3), `crypto` (SHA-256/HMAC, because nothing provides them
 and SigV4 is made of them), `sigv4`, `path` (URI handling), `fileio` (the
 `InputFile`/`OutputFile`/`FileIO` traits and the scheme resolver), `local`,
 `ranges` (coalescing many byte ranges into few requests), `blockcache` (a
@@ -46,10 +45,10 @@ from .http import (
     HttpBackend,
     HttpClient,
     backend_name,
+    backend_version,
     install_backend,
     Response,
     RetryPolicy,
-    curl_version,
     free_connection_pool,
     new_connection_pool,
     batch_stats,
