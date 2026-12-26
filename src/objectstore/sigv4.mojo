@@ -11,10 +11,9 @@ and `presign_url`, which moves the same material into the query string so a
 URL can be handed to something that knows nothing about AWS.
 """
 
-from std.ffi import OwnedDLHandle, c_long_long
-
+from . import _transport
 from .crypto import hmac_sha256, sha256_hex, to_hex
-from .http import Header, _ascii_lower, _backend, _lib, _trim
+from .http import Header, _ascii_lower, _backend, _trim
 from .path import url_encode
 
 
@@ -40,22 +39,15 @@ struct QueryParam(Copyable, Movable):
 
 
 def epoch_now() raises -> Int:
-    """Seconds since the Unix epoch, via the FFI shim.
+    """Seconds since the Unix epoch.
 
     Mojo's `std.time` offers only a monotonic clock, and SigV4 needs a real
     UTC timestamp — AWS rejects requests more than 15 minutes out of skew.
-    An installed HTTP backend supplies it instead.
     """
     ref b = _backend()
     if b:
         return b.value().epoch_now()
-    ref lib = _lib()
-    return _do_epoch_now(lib)
-
-
-def _do_epoch_now(imm lib: OwnedDLHandle) raises -> Int:
-    var epoch_fn = lib.get_function[c_long_long]("os_time_epoch")
-    return Int(epoch_fn())
+    return _transport.epoch_now()
 
 
 def _pad2(v: Int) -> String:

@@ -3,10 +3,9 @@
 AWS SigV4 is built entirely out of these two primitives, and nothing in the
 Mojo ecosystem provides either: hashes.mojo covers the *non-cryptographic*
 hashes Iceberg needs for partition transforms (murmur3, xxhash, CRC32), and no
-conda-resolvable package offers SHA-2. Rather than pull OpenSSL in through a
-second FFI shim — libcurl already links it, but its EVP surface is a moving
-target across conda builds — this module implements FIPS 180-4 and RFC 2104
-directly.
+conda-resolvable package offers SHA-2. OpenSSL is loaded only for TLS, at the
+first https request; signing must not depend on it, so this module implements
+FIPS 180-4 and RFC 2104 directly.
 
 SigV4 hashes the *whole* payload of every signed PUT, so this is not a
 negligible cost: a purely scalar compression function caps a multipart upload

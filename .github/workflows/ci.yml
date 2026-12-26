@@ -66,19 +66,14 @@ jobs:
       - name: Unit tests and CLI build
         run: pixi run check
 
-      # objectstore.http_evloop: the same suite over evloop (flare's reactor
-      # and futures, an HTTP/1.1 client, TLS over dlopen'd OpenSSL).
-      - name: Tests on the evloop backend
-        run: pixi run test-evloop
-
       # Through `pixi run`, with $CONDA_PREFIX set, and then from the plain
-      # shell, where the shim is found through the binary's rpath.
+      # shell.
       - name: CLI smoke
         run: |
           pixi run ./build/objectstore-mojo version
           pixi run ./build/objectstore-mojo stat file://$PWD/LICENSE
           pixi run ./build/objectstore-mojo head file://$PWD/NOTICE 40
-          pixi run ./build/objectstore-mojo ls file://$PWD/shim
+          pixi run ./build/objectstore-mojo ls file://$PWD/tests
           env -u CONDA_PREFIX ./build/objectstore-mojo version
           env -u CONDA_PREFIX ./build/objectstore-mojo stat file://$PWD/LICENSE
 

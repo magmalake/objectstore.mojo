@@ -20,6 +20,7 @@ from std.time import sleep
 from sigv4_vectors import sigv4_cases
 
 from evloop import block_on
+from objectstore import http_evloop
 from objectstore.aio import ReadRangesMany, RequestMany
 
 from objectstore.crypto import (
@@ -59,23 +60,24 @@ from objectstore.gcs import GcsConfig, split_gcs_uri
 from objectstore.http import (
     BatchRequest,
     Header,
+    HttpBackend,
     HttpClient,
+    Response,
     RetryPolicy,
     SHARED_POOL,
     backend_name,
+    backend_version,
     backoff_delay_ms,
     batch_stats,
     free_connection_pool,
-    header_blob,
+    install_backend,
     is_idempotent,
     new_connection_pool,
-    parse_headers,
     pool_stats,
     reset_batch_stats,
     reset_pool_stats,
     retryable_status,
     s3_retryable_error,
-    shim_abi,
 )
 from objectstore.httpio import HttpInputFile
 from objectstore.local import (
@@ -261,8 +263,8 @@ def test_sha256_streaming_matches_one_shot() raises:
 
 
 def _libcrypto_path() -> String:
-    """libcrypto ships in this environment as a libcurl dependency. It is a
-    test-only oracle — nothing in `objectstore` links it."""
+    """libcrypto ships in this environment for TLS. Here it is
+    a test-only oracle: `objectstore` hashes for itself."""
     var prefix = getenv("CONDA_PREFIX", "")
     if prefix == "":
         return String("")
@@ -281,9 +283,8 @@ def _libcrypto_path() -> String:
 
 def test_sha256_matches_openssl() raises:
     """Cross-check against a second, independent implementation: OpenSSL's
-    `SHA256()`. libcrypto is already in the environment as a libcurl
-    dependency — this is a test-only oracle, nothing in `objectstore` links
-    it."""
+    `SHA256()`. libcrypto is already in the environment for TLS; here it is a
+    test-only oracle."""
     var path = _libcrypto_path()
     if path == "":
         print("SKIP test_sha256_matches_openssl: no libcrypto in CONDA_PREFIX")
@@ -561,25 +562,6 @@ def _http_base() -> String:
     return getenv("OBJECTSTORE_TEST_HTTP", "")
 
 
-def test_http_headers_encoding() raises:
-    var hs = List[Header]()
-    hs.append(Header("Accept", "application/json"))
-    hs.append(Header("X-Test", "abc"))
-    assert_equal(header_blob(hs), "Accept: application/json\nX-Test: abc")
-
-    var parsed = parse_headers(
-        String(
-            "HTTP/1.1 301 Moved\r\nLocation: /x\r\n\r\nHTTP/1.1 200 OK\r\n"
-            'Content-Type: text/plain\r\nETag: "abc"\r\n\r\n'
-        )
-    )
-    # Only the final response block survives: a redirect chain would otherwise
-    # leave the caller reading the wrong headers.
-    assert_equal(len(parsed), 2)
-    assert_equal(parsed[0].name, "Content-Type")
-    assert_equal(parsed[1].value, '"abc"')
-
-
 def test_http_get_and_range() raises:
     var base = _http_base()
     if base == "":
@@ -670,9 +652,9 @@ def _received_headers(report: String) -> Dict[String, String]:
 def test_http_body_requests_add_no_content_type() raises:
     """A body must not acquire a Content-Type the caller did not send.
 
-    The shim hands bodies to curl as POSTFIELDS, which on its own makes curl
-    add `Content-Type: application/x-www-form-urlencoded`. Real S3 then parses
-    a POST body as form fields and folds them into the canonical query it
+    HTTP libraries like to add `Content-Type:
+    application/x-www-form-urlencoded`. Real S3 then parses a POST body as
+    form fields and folds them into the canonical query it
     checks SigV4 against: every CompleteMultipartUpload failed with 403
     SignatureDoesNotMatch, while MinIO, which does not do that, passed.
     """
@@ -694,9 +676,12 @@ def test_http_body_requests_add_no_content_type() raises:
             "content-type" not in got,
             m + " with a body sent an unrequested " + r.text(),
         )
-        # An empty body goes through the same POSTFIELDS path.
+        # An empty body is no different.
         var empty = c.request(
-            m, base + "/headers/x", none, Span[UInt8, ImmUnsafeUntrackedOrigin]()
+            m,
+            base + "/headers/x",
+            none,
+            Span[UInt8, ImmUnsafeUntrackedOrigin](),
         )
         assert_true("content-type" not in _received_headers(empty.text()))
 
@@ -727,6 +712,263 @@ def test_http_timeout() raises:
         _ = c.get(base + "/slow?ms=3000")
 
 
+def _once() -> HttpClient:
+    """No retries, so a test sees what the transport itself does."""
+    var c = HttpClient()
+    c.retry = RetryPolicy.none()
+    c.timeout_ms = 5000
+    return c^
+
+
+def test_http_redirects() raises:
+    var base = _http_base()
+    if base == "":
+        print("SKIP test_http_redirects: no server")
+        return
+    var c = _once()
+    var hs = List[Header]()
+    hs.append(Header("Authorization", "Bearer secret"))
+    hs.append(Header("Cookie", "c=1"))
+    hs.append(Header("X-Amz-Security-Token", "secret"))
+    hs.append(Header("X-Test", "kept"))
+    var to = base + "/redirect/302?to="
+    assert_equal(c.get(to + "/files/hello.txt").status, 302)  # off by default
+
+    c.follow_redirects = True
+    var same = _received_headers(c.get(to + "/headers/x", hs).text())
+    assert_equal(same["authorization"], "Bearer secret")
+    assert_equal(same["cookie"], "c=1")
+    # Relative to the directory of the request's path, which is /redirect/.
+    assert_equal(c.get(to + "../files/hello.txt").status, 200)
+    assert_equal(c.get(to + "./302?to=/files/hello.txt").status, 200)
+    # Another port is another origin: credentials stay behind.
+    var other = getenv("OBJECTSTORE_TEST_HTTP6", "")
+    if other != "":
+        var got = _received_headers(c.get(to + other + "/headers/x", hs).text())
+        assert_equal(got["x-test"], "kept")
+        for name in ["authorization", "cookie", "x-amz-security-token"]:
+            assert_true(String(name) not in got, name)
+        assert_equal(got["host"], String(other.removeprefix("http://")))
+
+    var body = _bytes(String("12345"))
+    var kept = c.post(base + "/redirect/307?to=/headers/x", Span(body), hs)
+    assert_true("method=POST" in kept.text() and "body-len=5" in kept.text())
+    var turned = c.post(base + "/redirect/303?to=/headers/x", Span(body), hs)
+    assert_true("method=GET" in turned.text() and "body-len=0" in turned.text())
+    var head = c.head(base + "/redirect/303?to=/files/hello.txt")
+    assert_equal(head.status, 200)
+    assert_equal(len(head.body), 0)
+
+    var loop = String("/files/hello.txt")
+    for _ in range(6):
+        loop = String("/redirect/302?to=", loop)
+    with assert_raises(contains="more than 5 redirects"):
+        _ = c.get(base + loop)
+    # One deadline for the whole chain.
+    c.timeout_ms = 300
+    with assert_raises(contains="timed out"):
+        _ = c.get(to + "/slow?ms=2000")
+
+
+def test_http_tls_verification() raises:
+    """An unknown issuer and a wrong name are both refused, with an error that
+    says so; `SSL_CERT_FILE` names the CAs to trust."""
+    var base = getenv("OBJECTSTORE_TEST_TLS", "")
+    if base == "":
+        print("SKIP test_http_tls_verification: no server")
+        return
+    var c = _once()
+    with assert_raises(contains="certificate verify failed: self-signed"):
+        _ = c.get(base + "/")
+    c.pool = new_connection_pool()
+    with assert_raises(contains="certificate verify failed"):
+        _ = c.get(base + "/")
+    c.verify_tls = False
+    assert_equal(c.get(base + "/").status, 200)
+    # The unverified connection must not serve a client that verifies.
+    c.verify_tls = True
+    with assert_raises(contains="certificate verify failed"):
+        _ = c.get(base + "/")
+    free_connection_pool(c.pool)
+
+    var before = getenv("SSL_CERT_FILE", "")
+    _ = setenv("SSL_CERT_FILE", getenv("OBJECTSTORE_TEST_TLS_CA", ""))
+    c.pool = new_connection_pool()
+    try:
+        assert_equal(c.get(base + "/").status, 200)
+        with assert_raises(contains="hostname mismatch"):
+            _ = c.get(String(base.replace("127.0.0.1", "localhost")) + "/")
+    finally:
+        free_connection_pool(c.pool)
+        if before == "":
+            _ = unsetenv("SSL_CERT_FILE")
+        else:
+            _ = setenv("SSL_CERT_FILE", before)
+
+
+def test_http_addresses() raises:
+    """An IPv6 literal, and a name whose first address may refuse."""
+    var base = _http_base()
+    if base == "":
+        print("SKIP test_http_addresses: no server")
+        return
+    var c = _once()
+    # The server listens on 127.0.0.1 only; localhost is often ::1 first.
+    var named = String(base.replace("127.0.0.1", "localhost"))
+    assert_equal(c.get(named + "/files/hello.txt").status, 200)
+    var v6 = getenv("OBJECTSTORE_TEST_HTTP6", "")
+    if v6 == "":
+        print("SKIP the IPv6 half of test_http_addresses: no IPv6 loopback")
+        return
+    assert_equal(c.get(v6 + "/files/hello.txt").text(), "hello objectstore\n")
+
+
+def test_http_dropped_connections() raises:
+    """A pooled connection that died is replaced without the caller noticing;
+    an answer cut short is an error, never a short body."""
+    var base = getenv("OBJECTSTORE_TEST_WIRE", "")
+    if base == "":
+        print("SKIP test_http_dropped_connections: no server")
+        return
+    var c = _once()
+    c.pool = new_connection_pool()
+    for _ in range(5):
+        assert_equal(c.get(base + "/stale").text(), "ok")
+    # Closed only once the second request is in: nothing to notice beforehand.
+    assert_equal(c.get(base + "/eat").text(), "ok")
+    assert_equal(c.get(base + "/eat").text(), "ok")
+    with assert_raises(contains="closed before the response was complete"):
+        _ = c.get(base + "/short")
+    free_connection_pool(c.pool)
+
+
+def test_http_request_line_and_headers() raises:
+    """What a URL or a header may not smuggle into the request."""
+    var base = _http_base()
+    if base == "":
+        print("SKIP test_http_request_line_and_headers: no server")
+        return
+    var c = _once()
+    for bad in ["/files/a b", "/x HTTP/1.1\r\nX-Injected: 1", "/x\ny"]:
+        with assert_raises(contains="space or control character"):
+            _ = c.get(base + String(bad))
+    var hs = List[Header]()
+    hs.append(Header("X-Test", "a\r\nX-Injected: 1"))
+    with assert_raises(contains="line break"):
+        _ = c.get(base + "/headers/x", hs)
+    # A token read from a file often ends in a newline: trimmed, not refused.
+    var token = List[Header]()
+    token.append(Header("X-Test", "abc\n"))
+    var got = _received_headers(c.get(base + "/headers/x", token).text())
+    assert_equal(got["x-test"], "abc")
+    assert_equal(got["user-agent"], "objectstore.mojo")
+    assert_equal(got["accept"], "*/*")
+    # A fragment is the client's own business.
+    assert_equal(c.get(base + "/files/hello.txt#part").status, 200)
+    var upper = String(base.replace("http://", "HTTP://"))
+    assert_equal(c.get(upper + "/files/hello.txt").status, 200)
+
+
+def test_http_proxy_is_named_in_errors() raises:
+    """No proxy support: a failure says so when a proxy was configured."""
+    var c = _once()
+    var before = getenv("http_proxy", "")
+    var no_before = getenv("no_proxy", "")
+    _ = setenv("http_proxy", "http://127.0.0.1:1")
+    _ = setenv("no_proxy", "example.org")
+    try:
+        with assert_raises(contains="http_proxy is set, but objectstore"):
+            _ = c.get(String("http://127.0.0.1:9/x"))
+        _ = setenv("no_proxy", "example.org, 127.0.0.1")
+        try:
+            _ = c.get(String("http://127.0.0.1:9/x"))
+            raise Error("port 9 answered")
+        except e:
+            assert_true("Connection refused" in String(e), String(e))
+            assert_true("http_proxy" not in String(e), String(e))
+    finally:
+        _ = setenv("http_proxy", before)
+        _ = setenv("no_proxy", no_before)
+
+
+# A transport of the tests' own, for `install_backend`.
+def _fake_request(
+    pool: Int,
+    method: String,
+    url: String,
+    headers: List[Header],
+    body_addr: Int,
+    body_len: Int,
+    range_start: Int,
+    range_end: Int,
+    timeout_ms: Int,
+    follow_redirects: Bool,
+    verify_tls: Bool,
+) raises -> Response:
+    return Response(200, List[Header](), _bytes("fake " + method + " " + url))
+
+
+def _fake_many(
+    reqs: List[BatchRequest], timeout_ms: Int, verify: Bool, parallel: Int
+) raises -> List[Optional[Response]]:
+    var out = List[Optional[Response]]()
+    for k in range(len(reqs)):
+        out.append(Response(200, List[Header](), _bytes(reqs[k].url)))
+    return out^
+
+
+def _fake_int() raises -> Int:
+    return 1440938160
+
+
+def _fake_pool(pool: Int) raises:
+    pass
+
+
+def _fake_stats(pool: Int) raises -> Tuple[Int, Int]:
+    return Tuple(7, 1)
+
+
+def _fake_text() raises -> String:
+    return String("fake 1.0")
+
+
+def test_http_install_backend() raises:
+    """A program's own transport takes over requests, batches, stats and the
+    clock; `http_evloop.install()` gives the built-in one back."""
+    assert_equal(backend_name(), "evloop")
+    http_evloop.install()  # harmless on its own
+    assert_equal(backend_name(), "evloop")
+    install_backend(
+        HttpBackend(
+            String("fake"),
+            _fake_request,
+            _fake_many,
+            _fake_int,
+            _fake_pool,
+            _fake_stats,
+            _fake_pool,
+            _fake_int,
+            _fake_text,
+            _fake_text,
+        )
+    )
+    try:
+        assert_equal(backend_name(), "fake")
+        assert_equal(backend_version(), "fake 1.0")
+        var c = HttpClient()
+        assert_equal(c.get(String("x://y")).text(), "fake GET x://y")
+        var reqs = List[BatchRequest]()
+        reqs.append(BatchRequest.get(String("a")))
+        reqs.append(BatchRequest.get(String("b")))
+        assert_equal(c.request_many(reqs)[1].text(), "b")
+        assert_equal(pool_stats()[0], 7)
+        assert_equal(AmzTime.now().amz_date, "20150830T123600Z")
+    finally:
+        http_evloop.install()
+    assert_equal(backend_name(), "evloop")
+
+
 def test_http_input_file() raises:
     var base = _http_base()
     if base == "":
@@ -752,16 +994,13 @@ def test_http_input_file() raises:
 def test_http_connection_reuse() raises:
     """Twenty requests, one TCP connection — asserted from both ends.
 
-    curl's own connection counter says how many sockets it opened; the test
+    The pool's own counter says how many sockets it opened; the test
     server counts the distinct client ports it saw. Timing would only suggest
     reuse, these two prove it.
     """
     var base = _http_base()
     if base == "":
         print("SKIP test_http_connection_reuse: no server")
-        return
-    if shim_abi() < 2:
-        print("SKIP test_http_connection_reuse: shim ABI", shim_abi(), "< 2")
         return
     var c = HttpClient()
     reset_pool_stats()
@@ -780,13 +1019,13 @@ def test_http_connection_reuse() raises:
 def test_http_offers_only_http1() raises:
     """Against a server that prefers HTTP/2, single requests and batches
     still use HTTP/1.1: HTTP/2 would put a whole batch on one connection.
-    libcurl offers only http/1.1; evloop offers no protocol (no ALPN), which
-    the server reports as None and which also means HTTP/1.1."""
+    The client offers no protocol (no ALPN), which the server reports as None
+    and which means HTTP/1.1."""
     var base = getenv("OBJECTSTORE_TEST_TLS", "")
     if base == "":
         print("SKIP test_http_offers_only_http1: no server")
         return
-    var want = "None" if "evloop" in backend_name() else "http/1.1"
+    var want = String("None")
     var c = HttpClient()
     c.verify_tls = False
     assert_equal(c.get(base + "/").text(), want)
@@ -804,9 +1043,6 @@ def test_http_dedicated_pool() raises:
     var base = _http_base()
     if base == "":
         print("SKIP test_http_dedicated_pool: no server")
-        return
-    if shim_abi() < 2:
-        print("SKIP test_http_dedicated_pool: shim ABI", shim_abi(), "< 2")
         return
     var pool = new_connection_pool()
     assert_true(pool != SHARED_POOL)
@@ -912,8 +1148,7 @@ def test_http_read_ranges_coalesce() raises:
             String(StringSpan(unsafe_from_utf8=Span(got[k]))),
             _digits(want[k].offset, want[k].length),
         )
-    if shim_abi() >= 2:
-        assert_equal(stats[0], 1)
+    assert_equal(stats[0], 1)
 
     # A 64-byte gap splits them into three groups — the three clusters at 3,
     # at 1000 and at 5000 — and the bytes are identical either way.
@@ -925,8 +1160,7 @@ def test_http_read_ranges_coalesce() raises:
             String(StringSpan(unsafe_from_utf8=Span(split[k]))),
             _digits(want[k].offset, want[k].length),
         )
-    if shim_abi() >= 2:
-        assert_equal(pool_stats()[0], 3)
+    assert_equal(pool_stats()[0], 3)
 
 
 def test_http_request_many() raises:
@@ -935,9 +1169,6 @@ def test_http_request_many() raises:
     var base = _http_base()
     if base == "":
         print("SKIP test_http_request_many: no server")
-        return
-    if shim_abi() < 4:
-        print("SKIP test_http_request_many: shim older than ABI 4")
         return
     var c = HttpClient()
     var reqs = List[BatchRequest]()
@@ -978,10 +1209,9 @@ def test_http_request_many() raises:
 
 
 def test_http_body_not_the_range_asked() raises:
-    """A ranged GET is received into a buffer of the range's length (shim
-    ABI 6). An answer shorter than that, longer (a server that ignored the
-    Range), or chunked and longer, comes back whole and unchanged, alone and
-    in a batch."""
+    """An answer to a ranged GET that is shorter than the range, longer (a
+    server that ignored the Range), or chunked and longer, comes back whole
+    and unchanged, alone and in a batch."""
     var base = _http_base()
     if base == "":
         print("SKIP test_http_body_not_the_range_asked: no server")
@@ -1022,9 +1252,6 @@ def test_http_body_not_the_range_asked() raises:
 def test_http_request_many_transport_failure() raises:
     """A request that can't connect raises once its retries are spent, like
     `request`; the batch around it doesn't hide that."""
-    if shim_abi() < 4:
-        print("SKIP test_http_request_many_transport_failure: old shim")
-        return
     var c = HttpClient()
     c.retry = RetryPolicy.none()
     c.timeout_ms = 2000
@@ -1326,7 +1553,7 @@ def test_s3_addressing() raises:
     assert_equal(b[2], "/my-bucket/k")
 
     # A default port must be absent from the signed Host, because that is what
-    # curl sends; signing it would produce SignatureDoesNotMatch.
+    # the client sends; signing it would produce SignatureDoesNotMatch.
     var defport = S3Client(
         S3Config("https://s3.example:443", "us-east-1", True, creds.copy())
     )
@@ -1681,7 +1908,7 @@ def _s3_client() raises -> S3Client:
 
 def _assert_only_signed_headers(report: String, what: String) raises:
     """Every header the server received is either in the request's signed set
-    or one SigV4 lets travel unsigned and the shim always adds."""
+    or one SigV4 lets travel unsigned and the transport always adds."""
     var got = _received_headers(report)
     assert_true("authorization" in got, what + ": unsigned")
     var auth = got["authorization"]
@@ -1709,11 +1936,11 @@ def _assert_only_signed_headers(report: String, what: String) raises:
 
 
 def test_s3_sends_only_signed_headers() raises:
-    """What the shim puts on the wire for each S3 write, checked against what
+    """What the client puts on the wire for each S3 write, checked against what
     was signed — against a local echo server, so it runs without AWS.
 
     MinIO accepts extra unsigned headers and does not read a POST body as a
-    form, so it never noticed curl's default form Content-Type; real S3 did,
+    form, so it never noticed a default form Content-Type; real S3 did,
     and rejected every CompleteMultipartUpload. This is the check that would
     have caught it.
     """
@@ -1733,8 +1960,8 @@ def test_s3_sends_only_signed_headers() raises:
     var last = HttpClient().get(base + "/headers-last").text()
     assert_true("method=POST" in last, last)
     _assert_only_signed_headers(last, "CompleteMultipartUpload")
-    # Typed by the client itself, so an older shim that still adds curl's
-    # form default cannot reintroduce the bug.
+    # Typed by the client itself, so no transport default can reintroduce
+    # the bug.
     var sent = _received_headers(last)
     assert_true("content-type" in sent, "untyped Complete body: " + last)
     assert_equal(sent["content-type"], "application/xml")
@@ -2057,10 +2284,9 @@ def test_s3_read_ranges_coalesce() raises:
             got[k][want[k].length - 1],
             data[want[k].offset + want[k].length - 1],
         )
-    if shim_abi() >= 2:
-        # All nine spans fall inside one 256 KiB window, so one GET answers
-        # them; nine separate `read_range` calls would be nine.
-        assert_equal(requests, 1)
+    # All nine spans fall inside one 256 KiB window, so one GET answers
+    # them; nine separate `read_range` calls would be nine.
+    assert_equal(requests, 1)
     io.delete(loc)
 
 
@@ -2098,8 +2324,7 @@ def test_s3_read_ranges_at_once() raises:
         assert_equal(len(got[k]), want[k].length)
         for j in [0, want[k].length // 2, want[k].length - 1]:
             assert_equal(got[k][j], data[want[k].offset + j])
-    if shim_abi() >= 4:
-        assert_equal(batch_stats()[0], 6)
+    assert_equal(batch_stats()[0], 6)
     io.delete(loc)
 
 
@@ -2121,9 +2346,8 @@ def test_s3_suffix_reads() raises:
     reset_batch_stats()
     var tail = f.read_range(-8, 8)
     _check_range(tail, data, n - 8, 8)
-    if shim_abi() >= 4:
-        assert_equal(pool_stats()[0], 1)
-        assert_equal(batch_stats()[0], 0)
+    assert_equal(pool_stats()[0], 1)
+    assert_equal(batch_stats()[0], 0)
 
     # More than the object holds: all of it.
     var all = f.read_range(-(n + 100), n + 100)
@@ -2143,9 +2367,8 @@ def test_s3_suffix_reads() raises:
     _check_range(got[0], data, 0, 4)
     _check_range(got[1], data, n - 1000, 1000)
     _check_range(got[2], data, 200_000, 50)
-    if shim_abi() >= 4:
-        assert_equal(batch_stats()[0], 2)
-        assert_equal(pool_stats()[0], 0)
+    assert_equal(batch_stats()[0], 2)
+    assert_equal(pool_stats()[0], 0)
 
     # Several files' footers at once, as a scan asks for them.
     var other = String("s3://") + _s3_bucket() + "/suffix/other.bin"
@@ -2161,9 +2384,8 @@ def test_s3_suffix_reads() raises:
     _check_range(many[0][0], data, n - 64, 64)
     assert_true(many[1][0] == data2)
     _check_range(many[1][1], data2, 10, 10)
-    if shim_abi() >= 4:
-        assert_equal(batch_stats()[0], 3)
-        assert_equal(pool_stats()[0], 0)
+    assert_equal(batch_stats()[0], 3)
+    assert_equal(pool_stats()[0], 0)
 
     # An empty object has no last bytes.
     var empty = String("s3://") + _s3_bucket() + "/suffix/empty.bin"
@@ -2194,8 +2416,7 @@ def test_suffix_reads_other_backends() raises:
         reset_batch_stats()
         var tail = f.read_range(-7, 7)
         assert_equal(String(StringSpan(unsafe_from_utf8=Span(tail))), "3456789")
-        if shim_abi() >= 4:
-            assert_equal(pool_stats()[0], 1, loc)
+        assert_equal(pool_stats()[0], 1, loc)
         var all = f.read_range(-200_000, 200_000)
         assert_equal(len(all), 100_000, loc)
         var got = f.read_ranges([ByteRange(5, 3), ByteRange(-4, 4)])
@@ -2229,8 +2450,7 @@ def test_s3_read_all_many() raises:
             String(StringSpan(unsafe_from_utf8=Span(got[k]))),
             String("manifest ", k),
         )
-    if shim_abi() >= 4:
-        assert_equal(batch_stats()[0], 12)
+    assert_equal(batch_stats()[0], 12)
     var bad = locs.copy()
     bad.append(String("s3://") + _s3_bucket() + "/many/missing")
     with assert_raises(contains="many/missing"):
@@ -2274,10 +2494,9 @@ def test_s3_read_ranges_many() raises:
             assert_equal(len(got[f][k]), r.length)
             for j in [0, r.length - 1]:
                 assert_equal(got[f][k][j], datas[f][r.offset + j])
-    if shim_abi() >= 4:
-        # The first range of each file stands alone; the other two are
-        # under 1 MiB apart and coalesce: two requests a file, one batch.
-        assert_equal(batch_stats()[0], 6)
+    # The first range of each file stands alone; the other two are
+    # under 1 MiB apart and coalesce: two requests a file, one batch.
+    assert_equal(batch_stats()[0], 6)
     for ref loc in locs:
         io.delete(loc)
 
@@ -2317,14 +2536,19 @@ def test_s3_read_ranges_many_async() raises:
     for f in range(4):
         assert_equal(len(got[f]), len(sync[f]))
         for k in range(len(sync[f])):
-            assert_true(got[f][k] == sync[f][k], "file " + String(f) + " range " + String(k))
+            assert_true(
+                got[f][k] == sync[f][k],
+                "file " + String(f) + " range " + String(k),
+            )
     for ref loc in locs:
         io.delete(loc)
 
 
 def test_s3_read_ranges_many_async_missing_object() raises:
     if _s3_endpoint() == "":
-        print("SKIP test_s3_read_ranges_many_async_missing_object: no S3 server")
+        print(
+            "SKIP test_s3_read_ranges_many_async_missing_object: no S3 server"
+        )
         return
     var io = _minio_io()
     var locs = List[String]()
@@ -2897,18 +3121,13 @@ struct _HttpThreadCtx(Movable):
     var rounds: Int
     var per_batch: Int
     var seed: Int
-    var connects: Int
-    """Connections this thread's own pool opened (`pool_stats`)."""
     var failures: Int
 
-    def __init__(
-        out self, url: String, rounds: Int, per_batch: Int, seed: Int
-    ):
+    def __init__(out self, url: String, rounds: Int, per_batch: Int, seed: Int):
         self.url = url
         self.rounds = rounds
         self.per_batch = per_batch
         self.seed = seed
-        self.connects = 0
         self.failures = 0
 
 
@@ -2934,7 +3153,6 @@ def _http_thread(arg: _OpaquePtr) -> _OpaquePtr:
             for k in range(len(got)):
                 if got[k].text() != _digits(at + k * 1000, 100):
                     ctx[].failures += 1
-        ctx[].connects = pool_stats()[1]
     except:
         ctx[].failures += 1000
     return arg
@@ -2977,22 +3195,21 @@ def test_http_connections_outlive_their_thread() raises:
         print("SKIP test_http_connections_outlive_their_thread: no server")
         return
     reset_batch_stats()
-    var singles = 0
+    reset_pool_stats()
     for t in range(10):
         var ctxs = List[_HttpThreadCtx]()
         ctxs.append(_HttpThreadCtx(base + "/files/digits.txt", 1, 4, t))
         _run_http_threads(ctxs)
-        singles += ctxs[0].connects
     # One thread's worth, and a little slack for a connection the server
     # closed in between. Without the hand-over: 40 and 10.
     var opened = batch_stats()[1]
     assert_true(opened <= 8, "batches opened " + String(opened))
-    if backend_name() == "libcurl":
-        assert_true(singles <= 3, "single requests opened " + String(singles))
+    var singles = pool_stats()[1]
+    assert_true(singles <= 3, "single requests opened " + String(singles))
 
 
 def test_http_threads_come_and_go() raises:
-    """More threads at once than the shim parks, over and over, so handles
+    """Many threads at once, over and over, so handles
     change hands while others are in use: every byte must be right."""
     var base = _http_base()
     if base == "":
@@ -3062,9 +3279,8 @@ def test_s3_block_cache() raises:
     for k in range(len(on)):
         assert_true(again[k] == off[k])
     assert_true(cache.stats().hits > hits)
-    if shim_abi() >= 4:
-        assert_equal(pool_stats()[0], 1)
-        assert_equal(batch_stats()[0], 0)
+    assert_equal(pool_stats()[0], 1)
+    assert_equal(batch_stats()[0], 0)
 
     # An immutable file is not even HEADed the second time.
     _ = io.new_input(pq).read_ranges(want)
@@ -3073,9 +3289,8 @@ def test_s3_block_cache() raises:
     var p2 = io.new_input(pq).read_ranges(want)
     for k in range(len(p2)):
         assert_true(p2[k] == off[k])
-    if shim_abi() >= 4:
-        assert_equal(pool_stats()[0], 0)
-        assert_equal(batch_stats()[0], 0)
+    assert_equal(pool_stats()[0], 0)
+    assert_equal(batch_stats()[0], 0)
     assert_true(io.read_all(pq) == data)
 
     # Overwritten: a new ETag, so new bytes.
@@ -3665,5 +3880,8 @@ def main() raises:
             exit(1)
         return
     if read_memory_check():
+        return
+    if getenv("OBJECTSTORE_TLS_ONLY", "") == "1":
+        test_http_offers_only_http1()
         return
     TestSuite.discover_tests[__functions_in_module()]().run()

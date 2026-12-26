@@ -36,60 +36,35 @@ Working with a coding agent? `npx skills add mojoshelf/mojoshelf --skill mojoshe
 
 That resolves the tin from [mojoshelf](https://mojoshelf.org) and adds it — along with the tins it depends on — as **pixi git source dependencies**. magmalake tins are not published to a conda channel, so `pixi add objectstore-mojo` will not find them.
 
-## Why libcurl
+## The HTTP transport
 
-Phase 2 of this stack established that **no Mojo HTTP client resolves from
-conda**:
+[evloop](https://github.com/magmalake/evloop.mojo) underneath: flare's reactor
+and poll-based futures, an HTTP/1.1 client, and TLS through OpenSSL 3, loaded
+with `dlopen` at the first https request. There is no C to build and no
+libcurl (0.7 and earlier used it through a C shim). `openssl`, with its CA
+bundle, comes in as a run dependency of `evloop-mojo`.
 
-```
-floki          -> No candidates were found
-flare          -> No candidates were found
-lightbug-http  -> No candidates were found
-fire-http      -> No candidates were found
-```
+OpenSSL is looked for in `$CONDA_PREFIX/lib`, next to the executable and in
+its `../lib`, then on the binary's rpath, which `mojo build` points at the
+environment it built in, so a binary built with `pixi run mojo build` also
+runs from a plain shell. Certificates are checked against OpenSSL's default CA
+paths, or `SSL_CERT_FILE` / `SSL_CERT_DIR` when set.
 
-`flare` exists as a source checkout, but it is unpublished and builds OpenSSL
-FFI shims from activation scripts, which would make this tin unbuildable in CI.
-Meanwhile an Iceberg REST catalog needs HTTPS, an S3 client needs HTTPS, and a
-presigned URL is nothing but HTTPS. So this tin supplies the transport.
+What it doesn't do:
 
-It does it the way every other magmalake FFI tin binds a C library (zstd.mojo,
-lz4.mojo): **a tiny C shim built as a `pixi-build-cmake` package into
-`$CONDA_PREFIX/lib`, dlopened once per process through an `OwnedDLHandle`.**
-The shim is found with or without `CONDA_PREFIX` (`src/objectstore/_dlopen.mojo`:
-`$CONDA_PREFIX/lib`, then next to the executable and in its `../lib`, then
-the binary's rpath, which `mojo build` points at the environment it built
-in), so a binary built with `pixi run mojo build` also runs from a plain
-shell; when none has it, the call raises an Error saying to set
-`CONDA_PREFIX`. conda-forge's
-`libcurl` brings TLS and a CA bundle on every platform we target, and
-`pixi-build-cmake` is already proven to find a C compiler on both the ubuntu
-and macos runners.
+* **Proxies.** `http_proxy`, `https_proxy` and `all_proxy` are ignored: every
+  request connects directly. One that fails while such a variable applies to
+  it names the variable in its error.
+* **`user:password@` in a URL.** It is refused; send an `Authorization` header.
+* **An early answer to a large upload.** The whole body is sent before the
+  response is read, so a server that rejects a `PUT` and closes the connection
+  midway (MinIO does, on a bad signature) shows up as a broken pipe, not as
+  its 403.
+* **Skipping a dead address.** A name with several addresses falls through
+  one that refuses the connection, not one that never answers.
+* **HTTP/2.** A batch wants a connection per request anyway.
 
-The shim (`shim/curl_wrapper.c`, ~260 lines) exists for a specific reason:
-`curl_easy_setopt` is a C variadic, and while Mojo 1.0's `external_call` can
-express variadics through `num_fixed_args`, a **dlopened** symbol cannot. So the
-shim collapses a whole request into one fixed-arity call —
-
-```c
-os_http_result *os_http_request(method, url, headers_blob, body, body_len,
-                                range_start, range_end, timeout_ms,
-                                follow_redirects, verify_tls);
-```
-
-— and returns an opaque result read through accessors (`_status`, `_body`,
-`_body_len`, `_headers`, `_error`) and released with `os_http_result_free`, so
-buffer ownership never straddles the boundary. Headers cross as one
-LF-separated blob of `Name: Value` lines, which is lossless (an HTTP header
-value cannot contain a bare LF) and spares the Mojo side a `char*[]`.
-
-Since 0.2 the curl handle **persists** between requests, in an opaque client
-(`os_http_client_new` / `_free`, taken by `os_http_request_ex`) — see
-[Connection reuse](#connection-reuse). `os_http_request` keeps its 0.1
-signature and now means "on the process-wide client", because a consumer's
-lock file can pin an older `objectstore-shim` build while it compiles against
-newer Mojo sources; `os_http_shim_abi()` returns 1 for the old shim and 2 for a
-pooling one.
+A program can bring its own transport with `install_backend`.
 
 Defaults, and why:
 
@@ -98,8 +73,8 @@ Defaults, and why:
 | redirects **off** | a presigned URL carries its signature in the query string and must never be silently re-issued elsewhere |
 | TLS verification **on** | `verify_tls=False` exists for self-signed test servers and is never the default |
 | no `Accept-Encoding` | transparent gzip would make `Content-Length` describe the *compressed* body, so `HEAD` would report the wrong object size and `Range` would address the wrong bytes |
-| `Expect:` cleared | curl adds `Expect: 100-continue` to large uploads, costing a round trip S3 does not need |
-| proxies from the environment | `http_proxy` / `https_proxy` / `no_proxy` work as they do for curl itself |
+| no `Content-Type` of its own | S3 parses a form `POST` into the request it verifies, and rejects the signature |
+| credentials stay with their origin | a redirect to another scheme, host or port loses `Authorization`, `Cookie` and `X-Amz-Security-Token` |
 
 `HttpClient.request` raises only on **transport** failure. A 404 or a 500 comes
 back as a `Response` — the caller is the one that knows whether a missing object
@@ -109,7 +84,7 @@ is an error.
 
 | Module | What it is |
 |---|---|
-| `http.mojo` + `shim/` | `HttpClient` (`get`/`put`/`post`/`delete`/`head`), `Response{status, headers, body}`, custom headers, `Range`, timeouts, pooled connections, `RetryPolicy` |
+| `http.mojo` | `HttpClient` (`get`/`put`/`post`/`delete`/`head`), `Response{status, headers, body}`, custom headers, `Range`, timeouts, pooled connections, `RetryPolicy` |
 | `crypto.mojo` | SHA-256 and HMAC-SHA256, pure Mojo, plus hex — with hardware backends (ARMv8 crypto extension, x86 SHA-NI) and a portable scalar fallback |
 | `sigv4.mojo` | AWS Signature V4: canonical request, string to sign, signing key, header and query flavours |
 | `ranges.mojo` | `ByteRange` and the plan that coalesces many nearby ranges into few requests |
@@ -125,10 +100,9 @@ is an error.
 
 `crypto.mojo` is here because nothing in the Mojo ecosystem provides SHA-2:
 hashes.mojo covers only the *non-cryptographic* hashes Iceberg needs for
-partition transforms (murmur3, xxhash, CRC32). Adding a second FFI shim for
-OpenSSL's EVP surface — which moves between conda builds — was not worth it for
-two functions whose cost is irrelevant next to the round trip they
-authenticate. If a general-purpose home appears, this belongs in hashes.mojo.
+partition transforms (murmur3, xxhash, CRC32). Binding OpenSSL's EVP
+surface, which moves between conda builds, was not worth it for two functions
+whose cost is irrelevant next to the round trip they authenticate. If a general-purpose home appears, this belongs in hashes.mojo.
 
 ## The FileIO traits, and how iceberg.mojo adopts them
 
@@ -231,51 +205,28 @@ automatically, because a custom endpoint almost never has the wildcard DNS
 virtual-host addressing needs. Set `s3.path-style-access = false` to override.
 
 The signed `Host` omits a default port (`:443` on https, `:80` on http) because
-that is what curl actually sends; signing it produces a `SignatureDoesNotMatch`
+that is what the client actually sends; signing it produces a `SignatureDoesNotMatch`
 that looks like a credential problem.
 
 ## Connection reuse
 
-Every request used to create and destroy a libcurl easy handle, so every
-request paid a fresh TCP and TLS handshake. That is the whole of the old
-2.9 ms; the bytes were never the problem.
+A fresh TCP and TLS handshake per request was most of a small read's time
+(2.9 ms on loopback, in 0.1), so connections are kept open between requests.
 
-The handle now lives in the shim and persists. `curl_easy_reset` between
-requests clears every option (so nothing leaks from the last one) while
-explicitly keeping the live connections, the DNS cache and the TLS session
-cache — which is the entire reason it is worth keeping the handle rather than
-the options. `CURLOPT_TCP_KEEPALIVE` is on, `MAXCONNECTS` is 16 so alternating
-hosts (a REST catalog and an S3 endpoint) do not evict each other, and
-`FORBID_REUSE`/`FRESH_CONNECT` stay off. A process-wide share handle carries
-DNS entries and TLS sessions between clients.
-
-`HttpClient` holds no socket of its own: `pool` names a handle in the shim, and
+`HttpClient` holds no socket of its own: `pool` names a set of connections, and
 `SHARED_POOL` — the default — is the process-wide one. Two `HttpClient` values
 therefore share connections, which is what makes an Iceberg scan that
 constructs a fresh `S3Client` per file cheap. `new_connection_pool()` hands out
-a private one; **the caller owns it** and must `free_connection_pool` it, since
-`HttpClient` is `Copyable` and a copyable owner of a C resource is a double
-free waiting to happen.
+a private one, which the caller frees with `free_connection_pool`.
 
-Two things this needed:
-
-* **The shim pins itself.** Mojo closes its `OwnedDLHandle` when the value
-  dies, and a loader that honoured the `dlclose` would unmap the pooled
-  connections along with the library, silently turning reuse back into a
-  handshake per request. The shim takes a permanent `dlopen` reference to
-  itself the first time it is called.
-* **Threads.** Several threads can make requests at once (shim ABI 5): the
-  process-wide pool and a batch's multi handle are per thread, each with its
-  own connections. When a thread exits they are parked (16 threads' worth at
-  most), and the next new thread takes them over. What threads share —
-  DNS and TLS sessions — sits behind the share handle's locks, so a new
-  thread's first connection resumes a TLS session. Connections aren't
-  shared: curl doesn't support one connection cache in use by several
-  threads at once. A private pool from `new_connection_pool` belongs to one
-  thread at a time.
+**Threads.** Several threads can make requests at once: each takes a set of
+connections from the shared pool for the length of a request or batch, then
+puts it back, so a thread that exits leaves its connections to the next. A
+private pool belongs to one thread at a time. A connection idle for 15 s, or
+closed by the server, is replaced.
 
 The tests assert reuse from both ends rather than inferring it from a
-stopwatch: curl's own connection counter (`pool_stats` → `(requests,
+stopwatch: the client's own counter (`pool_stats` → `(requests,
 connections)`) and the test server counting the distinct client ports it saw.
 
 ## Retries
@@ -384,24 +335,18 @@ as HTTP has it.
 scan's groups don't coalesce into one, and on S3 each request waits tens of
 milliseconds before its first byte. HTTP and S3 files send all of a read's
 groups together, as a batch (`HttpClient.request_many`), and return once every
-one has answered: one thread, curl's multi interface underneath, up to
-`DEFAULT_MAX_PARALLEL` (16) in flight, on connections a persistent multi
-handle keeps open from one batch to the next. A request that fails in
+one has answered: one thread, up to `DEFAULT_MAX_PARALLEL` (16) in flight, on
+connections kept open from one batch to the next. A request that fails in
 transport or gets a retryable status is tried again on its own under the
 client's `RetryPolicy`. Four row groups' worth of a column, with 30 ms of
 latency per request on loopback: 145 ms one by one, 43 ms at once.
 
 `FileIOResolver.read_all_many(locations)` does the same for whole objects,
 each signed for its own location: an Iceberg table's manifests, read for one
-plan. A shim older than ABI 4 has no batches, and both fall back to one
-request at a time.
+plan.
 
-**A body is received once.** With shim ABI 6, a range's bytes go straight
-into the `List` the read returns, allocated at the range's length; a body of
-unknown length is buffered at its Content-Length. The shim never grows a body
-with `realloc`: on macOS, bodies grown that way stayed resident after they
-were freed, so reading 32 MB objects one at a time grew by about 32 MB a read
-(objectstore#46). `tests/run_tests.sh` checks the peak stays flat over a loop
+**A body's buffer is allocated once**, at its Content-Length, so nothing is
+grown and copied as it arrives. `tests/run_tests.sh` checks the peak stays flat over a loop
 of reads against MinIO.
 
 ## Block cache
@@ -601,7 +546,7 @@ kernel says through `AT_HWCAP`, otherwise scalar. That path reports itself as
 **OpenSSL is still faster** — 3178 MB/s to our 2700 on the same M4, since
 libcrypto has had hand-written assembly for this for a decade. The point was
 never to beat it. The point was to stop paying a 45× penalty for *not* linking
-it: `objectstore` still has exactly one native dependency, and it is libcurl.
+it: OpenSSL is loaded for TLS alone, and signing never touches it.
 
 ## Not implemented
 
@@ -665,7 +610,7 @@ and tears them down:
 * **SHA-256 cross-checks, 1000 pseudo-random buffers of 0..10 KB each**, of
   whichever backend this build compiled in against the portable scalar one
   *and* against OpenSSL's `SHA256()` — libcrypto is already in the environment
-  as a libcurl dependency, so it is free as a test oracle even though nothing
+  for TLS, so it is free as a test oracle even though nothing
   links it. Three fixed vectors would not catch a message-schedule bug that
   only appears at some particular block count, which is exactly the bug the
   intrinsics could have. Plus a ragged-chunk streaming check against the
@@ -676,9 +621,10 @@ and tears them down:
   from HTTP/1.1 by RFC 7230 and cannot be expressed as a `Name: Value` pair.
   Regenerate with `tools/gen_sigv4_vectors.py`;
 * the HTTP client against `tests/http_server.py` — every verb, custom headers,
-  ranges (including open-ended and suffix), 404/403/500, and a timeout;
+  ranges (including open-ended and suffix), 404/403/500, a timeout, redirects,
+  certificate checks, IPv6, and connections the server drops;
 * **connection reuse**, asserted from both ends: twenty requests, one socket
-  by curl's own counter and one client port by the server's;
+  by the client's own counter and one client port by the server's;
 * **retries**, against a route that fails N times and then succeeds and counts
   the attempts it saw — transient recovery, giving up, 501 left alone, a bare
   `POST` not repeated, a keyed one repeated, and the two S3 error codes hiding
@@ -721,19 +667,10 @@ on.
 mojo build my.mojo -I ../objectstore.mojo/src
 ```
 
-CI for a consumer therefore has to check this repo out next to its own, and the
-`objectstore-shim` package must be in the environment — add
-`objectstore-shim = { path = "../objectstore.mojo/shim" }` to its dependencies,
-or depend on the `objectstore-mojo` conda package, which pulls the shim in as a
-run dependency.
-
-Those two halves can be **different versions**, because a lock file pins the
-git dependency to a commit while `-I` follows the checkout. So the shim's ABI
-is additive: `os_http_request` still has its 0.1 signature, and 0.2's Mojo
-sources call it for the default pool. A consumer pinned to a 0.1 shim compiles
-and runs unchanged against 0.2 sources — it simply does not get connection
-reuse until it updates the pin. `objectstore.http.shim_abi()` says which it
-has.
+CI for a consumer therefore has to check this repo out next to its own, with
+[evloop.mojo](https://github.com/magmalake/evloop.mojo) (`-I ../evloop.mojo/src`)
+and `openssl` 3.x in the environment, or depend on the `objectstore-mojo`
+package, which brings both.
 
 ## License
 

@@ -19,7 +19,7 @@ from objectstore.crypto import (
     sha256_scalar,
 )
 from objectstore.fileio import FileIOResolver
-from objectstore.http import curl_version
+from objectstore.http import backend_version
 from objectstore.httpio import HttpInputFile
 from objectstore.local import LocalInputFile, LocalOutputFile, local_delete
 from objectstore.ranges import ByteRange
@@ -30,7 +30,7 @@ comptime MB = 1024 * 1024
 
 
 def _libcrypto_path() -> String:
-    """OpenSSL is in this environment as a libcurl dependency. The benchmark
+    """OpenSSL is in this environment as an evloop dependency (TLS). The benchmark
     uses it as a reference point only — `objectstore` does not link it."""
     var prefix = getenv("CONDA_PREFIX", "")
     if prefix == "":
@@ -77,7 +77,7 @@ def _per_request(
 
 
 def main() raises:
-    print(curl_version())
+    print(backend_version())
     var scratch = getenv("OBJECTSTORE_BENCH_DIR", "build")
     var path = scratch + "/bench-100mb.bin"
     var n = 100 * MB

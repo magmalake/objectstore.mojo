@@ -19,7 +19,7 @@ under a location prefix — see `fileio.FileIOResolver`), and presigned URLs,
 which carry the signature in the query string and need no credentials at the
 point of use at all.
 
-The instance role is what AWS SDKs fall back to as well. The shim does the
+The instance role is what AWS SDKs fall back to as well. `_transport` does the
 lookup and caches it for the process, "not on EC2" included, until five
 minutes before the credentials expire. `AWS_EC2_METADATA_DISABLED=true` turns
 it off and `AWS_EC2_METADATA_SERVICE_ENDPOINT` points it elsewhere. From a
@@ -888,10 +888,9 @@ struct S3Client(Copyable, Movable):
         var params = List[QueryParam]()
         params.append(QueryParam("uploadId", upload_id))
         # Said explicitly, not left to the transport: a POST body without a
-        # Content-Type went out as curl's default form encoding, which real S3
-        # parses into the canonical query string — 403 SignatureDoesNotMatch.
-        # The shim now sends no default, but this keeps the request correct
-        # against an older installed shim too.
+        # Content-Type may go out as a form (an HTTP library's default), which
+        # real S3 parses into the canonical query string — 403
+        # SignatureDoesNotMatch.
         var extra = List[Header]()
         extra.append(Header("Content-Type", "application/xml"))
         var r = self.request("POST", bucket, key, params, doc.as_bytes(), extra)
@@ -1089,7 +1088,7 @@ struct S3Client(Copyable, Movable):
 
 
 def _host_header(scheme: String, host: String) -> String:
-    """The `Host` value curl will actually send — default ports omitted.
+    """The `Host` value the transport will actually send — default ports omitted.
 
     SigV4 signs the host, so getting this wrong produces a
     `SignatureDoesNotMatch` that looks like a credential problem.

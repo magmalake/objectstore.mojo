@@ -1,58 +1,51 @@
-"""`objectstore.http` — an HTTP/HTTPS client over libcurl.
+"""`objectstore.http` — an HTTP/HTTPS client over evloop.
 
-**Why libcurl.** Nothing in the Mojo package ecosystem gives this repo a TLS
-capable HTTP client: `floki`, `flare`, `lightbug-http` and `fire-http` all fail
-to resolve from conda ("No candidates were found") on both the stable and the
-nightly toolchain, and an object store without HTTPS is not an object store.
-conda-forge's `libcurl` ships TLS and a CA bundle for every platform we target,
-so this tin follows the magmalake FFI recipe (zstd.mojo, lz4.mojo): a tiny C
-shim built as a `pixi-build-cmake` package into `$CONDA_PREFIX/lib`, found by
-`_dlopen.open_library` (with or without `CONDA_PREFIX`) and dlopened once per
-process through an `OwnedDLHandle`.
+The transport is [evloop](https://github.com/magmalake/evloop.mojo): flare's
+reactor and futures, an HTTP/1.1 client, and TLS through OpenSSL 3, which is
+loaded with `dlopen` at the first https request. It is Mojo all the way down
+to the socket calls, so there is no C to build. `_transport.mojo` holds it;
+this module is the public API, the retries and the headers.
 
-The shim exists because `curl_easy_setopt` is a C variadic, which a dlopened
-symbol cannot express; `shim/curl_wrapper.c` collapses a whole request into one
-fixed-arity call and hands back an opaque result object read through accessors.
+**Certificates.** Chains are checked against OpenSSL's default CA paths: the
+environment's bundle (conda's `ca-certificates`), or `SSL_CERT_FILE` and
+`SSL_CERT_DIR` when set. The name must match too. `verify_tls=False` turns
+both off.
 
-Every FFI-calling worker takes the handle as a borrowed `imm` parameter: Mojo
-destroys a value at its last syntactic use, so a function that both owned the
-handle and called `get_function` on it would `dlclose` the library before the
-returned function pointer is invoked.
+**Proxies.** Not supported: `http_proxy`, `https_proxy` and `all_proxy` are
+not used, and a request that fails while one of them applies says so.
 
-**Connection reuse.** The curl easy handle lives in the shim and persists
-across requests, so a second request to the same host reuses its TCP and TLS
-session instead of shaking hands again — the difference between ~2.9 ms and
-~0.2 ms per range read on loopback. Requests go to a process-wide pool by
-default; `new_connection_pool` hands out a private one for a caller that wants
-its connections kept apart.
+**Connection reuse.** A second request to the same host reuses its TCP and
+TLS session instead of shaking hands again — the difference between ~2.9 ms
+and ~0.2 ms per range read on loopback. A connection idle for 15 s is not
+reused. Requests go to a process-wide pool by default; `new_connection_pool`
+hands out a private one for a caller that wants its connections kept apart.
 
-**Threads.** Requests can be made from several threads at once (shim ABI
-5): `SHARED_POOL` and a batch's multi handle are per thread in the shim, with
-their own connections, and what threads share — DNS and TLS sessions — sits
-behind locks. A thread that exits leaves its connections to the next new one.
-A private pool from `new_connection_pool` belongs to one thread at a time.
+**Threads.** Requests can be made from several threads at once: each takes a
+set of connections from the shared pool for the length of a request or batch
+and puts it back, so a thread that exits leaves its connections to the next
+one. A private pool belongs to one thread at a time.
 
 **Batches.** `request_many` sends several requests at once and returns when
-all have answered: one thread, curl's multi interface underneath, its own
-persistent connections. A ranged read of a Parquet file is mostly waiting for
-first bytes, so overlapping the waits is most of the speed there is to have.
+all have answered, on one thread. A ranged read of a Parquet file is mostly
+waiting for first bytes, so overlapping the waits is most of the speed there
+is to have.
 
 **Retries.** Transport failures, 429 and most 5xx are retried with exponential
 backoff and jitter, but only for requests that can safely be repeated — see
 `RetryPolicy`. A response that is *returned* is never retried behind the
 caller's back on a method the server might have already acted on.
 
-**Other transports.** libcurl is the default and needs nothing. A program
-can install another transport once, before its first request, with
-`install_backend`: then requests, batches, pools, their stats, the clock
-SigV4 signs with and the instance-role lookup all go through it, and the
-shim is never loaded.
+**Other transports.** A program can install its own once, before its first
+request, with `install_backend`: then requests, batches, pools, their stats,
+the clock SigV4 signs with and the instance-role lookup all go through it.
 """
 
-from std.ffi import _Global, OwnedDLHandle, c_int, c_long, c_long_long, c_size_t
-
-from ._dlopen import open_library
+from std.ffi import _Global
 from std.time import monotonic, sleep
+
+from evloop.http import Header as EHeader, HttpRequest, HttpResponse
+
+from . import _transport
 
 
 comptime DEFAULT_MAX_PARALLEL = 16
@@ -87,13 +80,13 @@ comptime StatsFn = def(Int) thin raises -> Tuple[Int, Int]
 comptime EpochFn = def() thin raises -> Int
 comptime TextFn = def() thin raises -> String
 
-comptime BATCH_POOL = -1
+comptime BATCH_POOL = _transport.BATCHES
 """Passed to a backend's `stats`/`reset_stats` for the batch counters."""
 
 
 @fieldwise_init
 struct HttpBackend(Copyable, Movable):
-    """A transport other than the libcurl shim: see `install_backend`."""
+    """A transport other than the built-in one: see `install_backend`."""
 
     var name: String
     var request: RequestFn
@@ -108,6 +101,7 @@ struct HttpBackend(Copyable, Movable):
     var instance_credentials: TextFn
     """As `instance_credentials_blob`."""
     var version: TextFn
+    """What `backend_version` answers."""
 
 
 struct _BackendSlot(Movable):
@@ -143,83 +137,28 @@ def _backend() raises -> ref[MutUnsafeUntrackedOrigin] Optional[HttpBackend]:
     return _BACKEND.get_or_create_ptr()[].backend
 
 
+def _use_builtin() raises:
+    """Undoes `install_backend`."""
+    _BACKEND.get_or_create_ptr()[].backend = None
+
+
 def backend_name() raises -> String:
-    """`"libcurl"`, or the installed backend's name."""
+    """`"evloop"`, or the installed backend's name."""
     ref b = _backend()
     if b:
         return b.value().name
-    return String("libcurl")
+    return String("evloop")
 
 
-struct _Shim(Movable):
-    """The process-wide shim handle, or why it couldn't be opened."""
-
-    var handle: Optional[OwnedDLHandle]
-    var error: String
-
-    def __init__(out self):
-        try:
-            self.handle = open_library(
-                "objectstore.mojo", "libobjectstoremojo.so"
-            )
-            self.error = String("")
-        except e:
-            self.handle = None
-            self.error = String(e)
+def backend_version() raises -> String:
+    """One line on the transport in use, for a program's `version` output."""
+    ref b = _backend()
+    if b:
+        return b.value().version()
+    return String("evloop (HTTP/1.1, TLS over OpenSSL 3)")
 
 
-def _open_lib() -> _Shim:
-    """`dlopen` the shim, once, for the life of the process. A failure is
-    kept and raised by `_lib()` on every use, never an abort."""
-    return _Shim()
-
-
-comptime _LIB = _Global["objectstore_mojo_shim", _open_lib]
-"""The shim handle, opened on first use and never closed.
-
-Every call used to `dlopen` and `dlclose` the shim; one handle for the
-process also runs the library search (`_dlopen.open_library`, which works
-with or without `CONDA_PREFIX`) once. `_Global` initialises exactly once
-even under concurrent first use, so the handle is safe to reach from
-worker threads.
-"""
-
-
-def _lib() raises -> ref[MutUnsafeUntrackedOrigin] OwnedDLHandle:
-    """The cached handle, borrowed. Never destroy the referent.
-
-    Raises:
-        Error: If the shim can't be found (see `_dlopen.open_library`).
-    """
-    ref shim = _LIB.get_or_create_ptr()[]
-    if not shim.handle:
-        raise Error(shim.error)
-    return shim.handle.unsafe_value()
-
-
-def _cstr(s: String) -> List[UInt8]:
-    """A NUL-terminated copy of `s`, owned by the caller.
-
-    Kept as an explicit buffer rather than reaching for `String`'s internal
-    pointer so the lifetime is visible: the caller holds it across the FFI
-    call.
-    """
-    var out = List[UInt8]()
-    var b = s.as_bytes()
-    for k in range(len(b)):
-        out.append(b[k])
-    out.append(0)
-    return out^
-
-
-def _read_cstring(addr: Int) -> String:
-    if addr == 0:
-        return String("")
-    var p = Pointer[UInt8, ImmUnsafeUntrackedOrigin](unsafe_from_address=addr)
-    return String(unsafe_from_utf8_ptr=p)
-
-
-comptime SHARED_POOL = 0
+comptime SHARED_POOL = _transport.SHARED
 """The process-wide connection pool, which is what every `HttpClient` uses
 unless it is given one of its own."""
 
@@ -230,26 +169,16 @@ unless it is given one of its own."""
 
 
 def new_connection_pool() raises -> Int:
-    """A private pool: one persistent curl handle, its own connections.
+    """A private pool: its own connections, shared with no other client.
 
     Returns an opaque handle to pass as `HttpClient.pool`. **The caller owns
     it** and must call `free_connection_pool`; there is no destructor here
-    because `HttpClient` is `Copyable`, and a copyable owner of a C resource
-    is a double free waiting to happen. Most callers want `SHARED_POOL`.
+    because `HttpClient` is `Copyable`: every copy names the same pool. Most callers want `SHARED_POOL`.
     """
     ref b = _backend()
     if b:
         return b.value().pool_new()
-    ref lib = _lib()
-    return _pool_new(lib)
-
-
-def _pool_new(imm lib: OwnedDLHandle) raises -> Int:
-    var new_fn = lib.get_function[Int]("os_http_client_new")
-    var p = Int(new_fn())
-    if p == 0:
-        raise Error("objectstore.http: could not create a connection pool")
-    return p
+    return _transport.pool_new()
 
 
 def free_connection_pool(pool: Int) raises:
@@ -260,33 +189,21 @@ def free_connection_pool(pool: Int) raises:
     if b:
         b.value().pool_free(pool)
         return
-    ref lib = _lib()
-    _pool_free(lib, pool)
-
-
-def _pool_free(imm lib: OwnedDLHandle, pool: Int) raises:
-    var free_fn = lib.get_function[NoneType]("os_http_client_free")
-    _ = free_fn(pool)
+    _transport.pool_free(pool)
 
 
 def pool_stats(pool: Int = SHARED_POOL) raises -> Tuple[Int, Int]:
     """`(requests, connections)` for a pool since the last `reset_pool_stats`.
 
-    `connections` is what curl actually opened, so reuse is the observation
+    `connections` is how many sockets were opened, so reuse is the observation
     that it stays at 1 while `requests` climbs — which is how the tests prove
-    it rather than inferring it from a stopwatch.
+    it rather than inferring it from a stopwatch. `SHARED_POOL`'s counts are
+    every thread's together.
     """
     ref b = _backend()
     if b:
         return b.value().stats(pool)
-    ref lib = _lib()
-    return _pool_stats(lib, pool)
-
-
-def _pool_stats(imm lib: OwnedDLHandle, pool: Int) raises -> Tuple[Int, Int]:
-    var req_fn = lib.get_function[c_long]("os_http_client_requests")
-    var con_fn = lib.get_function[c_long]("os_http_client_connects")
-    return Tuple(Int(req_fn(pool)), Int(con_fn(pool)))
+    return _transport.pool_stats(pool)
 
 
 def reset_pool_stats(pool: Int = SHARED_POOL) raises:
@@ -294,56 +211,20 @@ def reset_pool_stats(pool: Int = SHARED_POOL) raises:
     if b:
         b.value().reset_stats(pool)
         return
-    ref lib = _lib()
-    var reset_fn = lib.get_function[NoneType]("os_http_client_reset_stats")
-    _ = reset_fn(pool)
-
-
-def shim_abi() raises -> Int:
-    """1 = a fresh curl handle per request (0.1.x); 2 = pooled connections;
-    3 = `instance_credentials_blob`; 4 = batches (`request_many`); 5 = safe
-    from several threads; 6 = bodies received into a buffer this side owns.
-    An installed backend provides 1 to 5, so it answers 5 without loading
-    the shim."""
-    ref b = _backend()
-    if b:
-        return 5
-    ref lib = _lib()
-    return _shim_abi(lib)
-
-
-def _shim_abi(imm lib: OwnedDLHandle) raises -> Int:
-    var abi_fn = lib.get_function[c_long]("os_http_shim_abi")
-    return Int(abi_fn())
+    _transport.reset_pool_stats(pool)
 
 
 def instance_credentials_blob() raises -> String:
-    """The EC2 instance role's credentials, as the shim's IMDSv2 lookup hands
-    them back: `access-key-id\nsecret\ntoken\nexpiry-epoch`, or `""` when
-    there are none.
+    """The EC2 instance role's credentials (IMDSv2), as
+    `access-key-id\\nsecret\\ntoken\\nexpiry-epoch`, or `""` when there are none.
 
-    The shim caches the answer for the process, "none" included, so this is
-    cheap to call per request. A shim older than ABI 3 has no lookup and
-    answers `""` as well.
+    The answer is cached for the process, "none" included, so this is cheap
+    to call per request.
     """
     ref b = _backend()
     if b:
         return b.value().instance_credentials()
-    ref lib = _lib()
-    return _instance_credentials(lib)
-
-
-def _instance_credentials(imm lib: OwnedDLHandle) raises -> String:
-    var abi_fn = lib.get_function[c_long]("os_http_shim_abi")
-    if Int(abi_fn()) < 3:
-        return String()
-    var creds_fn = lib.get_function[c_long]("os_imds_credentials")
-    var buf = List[UInt8](length=8192, fill=0)
-    var n = Int(creds_fn(Int(buf.unsafe_ptr()), c_size_t(len(buf))))
-    if n <= 0:
-        return String()
-    buf.resize(n, 0)
-    return String(StringSpan(unsafe_from_utf8=Span(buf)))
+    return _transport.instance_credentials()
 
 
 # ---------------------------------------------------------------------------
@@ -386,22 +267,6 @@ def _trim(s: String) -> String:
     if i >= j:
         return String("")
     return String(StringSpan(unsafe_from_utf8=Span(b)[i:j]))
-
-
-def header_blob(headers: List[Header]) -> String:
-    """Headers as the shim wants them: `Name: Value` lines joined by LF.
-
-    An HTTP header value cannot contain a bare LF, so this encoding is
-    lossless and spares the FFI boundary a `char*[]`.
-    """
-    var out = String("")
-    for k in range(len(headers)):
-        if k > 0:
-            out += "\n"
-        out += headers[k].name
-        out += ": "
-        out += headers[k].value
-    return out^
 
 
 # ---------------------------------------------------------------------------
@@ -605,195 +470,72 @@ def suffix_body(mut r: Response, n: Int, what: String) raises -> List[UInt8]:
     return out^
 
 
-def parse_headers(raw: String) -> List[Header]:
-    """Parses curl's raw header text into pairs.
-
-    curl emits one header block per response it sees, so a redirect chain or a
-    `100 Continue` produces several. Only the last block describes the
-    response the caller gets, so a new status line resets the accumulator.
-    """
-    var out = List[Header]()
-    var b = raw.as_bytes()
-    var i = 0
-    var n = len(b)
-    while i < n:
-        var j = i
-        while j < n and b[j] != 10:
-            j += 1
-        var line = _trim(String(StringSpan(unsafe_from_utf8=Span(b)[i:j])))
-        i = j + 1
-        if line == "":
-            continue
-        if line.startswith("HTTP/"):
-            out = List[Header]()
-            continue
-        var c = line.find(":").or_else(-1)
-        if c < 0:
-            continue
-        var lb = line.as_bytes()
-        var name = _trim(String(StringSpan(unsafe_from_utf8=Span(lb)[0:c])))
-        var value = _trim(
-            String(StringSpan(unsafe_from_utf8=Span(lb)[c + 1 : len(lb)]))
-        )
-        out.append(Header(name^, value^))
-    return out^
-
-
 # ---------------------------------------------------------------------------
 # Client
 # ---------------------------------------------------------------------------
 
 
-def _do_request(
-    imm lib: OwnedDLHandle,
-    pool: Int,
+def evloop_request(
     method: String,
     url: String,
-    headers: String,
-    body: Span[UInt8, _],
+    headers: List[Header],
+    var body: List[UInt8],
     range_start: Int,
     range_end: Int,
-    timeout_ms: Int,
-    follow_redirects: Bool,
-    verify_tls: Bool,
-    expect_len: Int = 0,
-) raises -> Response:
-    """One request on the shim. With `expect_len` > 0 (a range of known
-    length) and a shim of ABI 6, the body is received straight into the
-    `List` the `Response` returns, allocated once at that length."""
-    var m = _cstr(method)
-    var u = _cstr(url)
-    var h = _cstr(headers)
+) raises -> HttpRequest:
+    """The library's request shape as an evloop `HttpRequest`.
 
-    var body_addr = 0
-    if len(body) > 0:
-        body_addr = Int(body.unsafe_ptr())
-    var into = expect_len > 0 and _shim_abi(lib) >= 6
-    var dst = List[UInt8](capacity=expect_len) if into else List[UInt8]()
-    var res: Int
-    if into:
-        var into_fn = lib.get_function[Int]("os_http_request_into")
-        res = into_fn(
-            pool,
-            Int(m.unsafe_ptr()),
-            Int(u.unsafe_ptr()),
-            Int(h.unsafe_ptr()),
-            body_addr,
-            c_size_t(len(body)),
-            c_long_long(range_start),
-            c_long_long(range_end),
-            c_long(timeout_ms),
-            c_int(1) if follow_redirects else c_int(0),
-            c_int(1) if verify_tls else c_int(0),
-            Int(dst.unsafe_ptr()),
-            c_size_t(expect_len),
-        )
-    elif pool == SHARED_POOL:
-        # The 0.1.x entry point, still exported and still meaning "the
-        # process-wide client". Calling it rather than `_ex` for the default
-        # case is what lets a consumer whose lock file pins an older
-        # objectstore-shim build compile against these sources unchanged.
-        var request_fn = lib.get_function[Int]("os_http_request")
-        res = request_fn(
-            Int(m.unsafe_ptr()),
-            Int(u.unsafe_ptr()),
-            Int(h.unsafe_ptr()),
-            body_addr,
-            c_size_t(len(body)),
-            c_long_long(range_start),
-            c_long_long(range_end),
-            c_long(timeout_ms),
-            c_int(1) if follow_redirects else c_int(0),
-            c_int(1) if verify_tls else c_int(0),
-        )
-    else:
-        var request_ex_fn = lib.get_function[Int]("os_http_request_ex")
-        res = request_ex_fn(
-            pool,
-            Int(m.unsafe_ptr()),
-            Int(u.unsafe_ptr()),
-            Int(h.unsafe_ptr()),
-            body_addr,
-            c_size_t(len(body)),
-            c_long_long(range_start),
-            c_long_long(range_end),
-            c_long(timeout_ms),
-            c_int(1) if follow_redirects else c_int(0),
-            c_int(1) if verify_tls else c_int(0),
-        )
-    # The three buffers must outlive the call above; naming them here is the
-    # documented way to stop Mojo destroying them at their last use.
-    _ = m^
-    _ = u^
-    _ = h^
-
-    if res == 0:
-        raise Error("objectstore.http: out of memory allocating result")
-
-    var rc_fn = lib.get_function[c_long]("os_http_result_rc")
-    var err_fn = lib.get_function[Int]("os_http_result_error")
-    var free_fn = lib.get_function[NoneType]("os_http_result_free")
-
-    var rc = Int(rc_fn(res))
-    if rc != 0:
-        var msg = _read_cstring(Int(err_fn(res)))
-        _ = free_fn(res)
-        raise Error(
-            "objectstore.http: " + method + " " + url + " failed: " + msg
-        )
-    return _take_response(lib, res, into, dst^)
+    Nothing is added that a store could misread: no Accept-Encoding (a
+    decoded body would not match its Content-Length or its Range) and no
+    Content-Type the caller didn't give (S3 folds a form POST's body into the
+    request it verifies).
+    """
+    var hs = List[EHeader](capacity=len(headers) + 3)
+    var agent = False
+    var accept = False
+    for k in range(len(headers)):
+        var name = headers[k].name
+        var value = _trim(headers[k].value)
+        if _breaks_line(name) or _breaks_line(value):
+            raise Error("header " + repr(name) + " has a line break in it")
+        var lower = _ascii_lower(name)
+        agent = agent or lower == "user-agent"
+        accept = accept or lower == "accept"
+        hs.append(EHeader(name, value))
+    if not agent:
+        hs.append(EHeader("User-Agent", "objectstore.mojo"))
+    if not accept:
+        hs.append(EHeader("Accept", "*/*"))
+    if range_start >= 0:
+        var r = "bytes=" + String(range_start) + "-"
+        if range_end >= 0:
+            r += String(range_end)
+        hs.append(EHeader("Range", r))
+    return HttpRequest(method, _transport.checked_url(url), hs^, body^)
 
 
-def _expect_len(method: String, range_start: Int, range_end: Int) -> Int:
-    """The body length a `GET` of `[range_start, range_end]` should get, or 0
-    when it isn't known."""
-    if method != "GET" or range_start < 0 or range_end < range_start:
-        return 0
-    return range_end - range_start + 1
+def _breaks_line(s: String) -> Bool:
+    for b in s.as_bytes():
+        if b == 13 or b == 10 or b == 0:
+            return True
+    return False
 
 
-def _take_response(
-    imm lib: OwnedDLHandle,
-    res: Int,
-    into: Bool = False,
-    var dst: List[UInt8] = List[UInt8](),
-) raises -> Response:
-    """Takes a successful result out of the shim and frees it. With `into`,
-    the request was given `dst`: a body that fit there is returned in it,
-    with no copy; one that didn't is copied as before."""
-    var status_fn = lib.get_function[c_long]("os_http_result_status")
-    var body_fn = lib.get_function[Int]("os_http_result_body")
-    var body_len_fn = lib.get_function[c_size_t]("os_http_result_body_len")
-    var hdr_fn = lib.get_function[Int]("os_http_result_headers")
-    var free_fn = lib.get_function[NoneType]("os_http_result_free")
-    var status = Int(status_fn(res))
-    var raw_headers = _read_cstring(Int(hdr_fn(res)))
-    if into:
-        var dst_len_fn = lib.get_function[c_long_long]("os_http_result_dst_len")
-        var got = Int(dst_len_fn(res))
-        if got >= 0:
-            _ = free_fn(res)
-            dst.resize(unsafe_uninit_length=got)
-            return Response(status, parse_headers(raw_headers), dst^)
-    var n = Int(body_len_fn(res))
-    var out = List[UInt8](capacity=n if n > 0 else 1)
-    if n > 0:
-        var src = Pointer[UInt8, ImmUnsafeUntrackedOrigin](
-            unsafe_from_address=Int(body_fn(res))
-        )
-        out.extend(
-            Span[UInt8, ImmUnsafeUntrackedOrigin](unsafe_ptr=src, length=n)
-        )
-    _ = free_fn(res)
-
-    return Response(status, parse_headers(raw_headers), out^)
+def from_evloop(var resp: HttpResponse) -> Response:
+    var hs = List[Header](capacity=len(resp.headers))
+    for k in range(len(resp.headers)):
+        hs.append(Header(resp.headers[k].name, resp.headers[k].value))
+    var body = List[UInt8]()
+    swap(body, resp.body)
+    return Response(resp.status, hs^, body^)
 
 
 @fieldwise_init
 struct BatchRequest(Copyable, Movable):
     """One request of a batch: a `GET` or `HEAD`, optionally ranged.
 
-    `expect_len`, when known, sizes the response buffer up front.
+    `expect_len` is the body length to expect when known, else 0: a hint for a
+    backend. The built-in one sizes buffers from Content-Length.
     """
 
     var method: String
@@ -818,92 +560,34 @@ struct BatchRequest(Copyable, Movable):
 
 
 def _run_batch(
-    imm lib: OwnedDLHandle,
     reqs: List[BatchRequest],
     timeout_ms: Int,
     verify_tls: Bool,
     max_parallel: Int,
 ) raises -> List[Optional[Response]]:
     """Every request at once; `None` for one that failed in transport."""
-    var new_fn = lib.get_function[Int]("os_http_batch_new")
-    var add_fn = lib.get_function[c_long]("os_http_batch_add")
-    var run_fn = lib.get_function[c_long]("os_http_batch_run")
-    var take_fn = lib.get_function[Int]("os_http_batch_take")
-    var batch_free_fn = lib.get_function[NoneType]("os_http_batch_free")
-    var rc_fn = lib.get_function[c_long]("os_http_result_rc")
-    var free_fn = lib.get_function[NoneType]("os_http_result_free")
-    var into = _shim_abi(lib) >= 6
-    var b = new_fn()
-    if b == 0:
-        raise Error("objectstore.http: out of memory allocating a batch")
-    # curl reads these strings when the batch runs, not when it's added:
-    # they live until then. So do the bodies' buffers, which curl writes:
-    # moving a List into `bodies` does not move its bytes.
-    var keep = List[List[UInt8]]()
-    var bodies = List[List[UInt8]](capacity=len(reqs))
-    var index = List[Int]()
+    var ereqs = List[HttpRequest](capacity=len(reqs))
     for k in range(len(reqs)):
         ref r = reqs[k]
-        var m = _cstr(r.method)
-        var u = _cstr(r.url)
-        var h = _cstr(header_blob(r.headers))
-        var i: Int
-        if into and r.expect_len > 0:
-            var dst = List[UInt8](capacity=r.expect_len)
-            var add_into_fn = lib.get_function[c_long]("os_http_batch_add_into")
-            i = Int(
-                add_into_fn(
-                    b,
-                    Int(m.unsafe_ptr()),
-                    Int(u.unsafe_ptr()),
-                    Int(h.unsafe_ptr()),
-                    c_long_long(r.range_start),
-                    c_long_long(r.range_end),
-                    Int(dst.unsafe_ptr()),
-                    c_size_t(r.expect_len),
-                    c_long(timeout_ms),
-                    c_int(1) if verify_tls else c_int(0),
-                )
+        ereqs.append(
+            evloop_request(
+                r.method,
+                r.url,
+                r.headers,
+                List[UInt8](),
+                r.range_start,
+                r.range_end,
             )
-            bodies.append(dst^)
+        )
+    var got = _transport.request_many(
+        ereqs^, timeout_ms, verify_tls, max_parallel
+    )
+    var out = List[Optional[Response]](capacity=len(got))
+    for k in range(len(got)):
+        if got[k]:
+            out.append(from_evloop(got[k].take()))
         else:
-            i = Int(
-                add_fn(
-                    b,
-                    Int(m.unsafe_ptr()),
-                    Int(u.unsafe_ptr()),
-                    Int(h.unsafe_ptr()),
-                    c_long_long(r.range_start),
-                    c_long_long(r.range_end),
-                    c_long_long(r.expect_len),
-                    c_long(timeout_ms),
-                    c_int(1) if verify_tls else c_int(0),
-                )
-            )
-            bodies.append(List[UInt8]())
-        index.append(i)
-        keep.append(m^)
-        keep.append(u^)
-        keep.append(h^)
-    _ = run_fn(b, c_long(max_parallel))
-    _ = len(keep)
-    var out = List[Optional[Response]](capacity=len(reqs))
-    for k in range(len(reqs)):
-        if index[k] < 0:
             out.append(None)
-            continue
-        var res = take_fn(b, c_long(index[k]))
-        if res == 0:
-            out.append(None)
-        elif Int(rc_fn(res)) != 0:
-            _ = free_fn(res)
-            out.append(None)
-        else:
-            var dst = List[UInt8]()
-            swap(dst, bodies[k])
-            var given = into and reqs[k].expect_len > 0
-            out.append(_take_response(lib, res, given, dst^))
-    _ = batch_free_fn(b)
     return out^
 
 
@@ -913,10 +597,7 @@ def batch_stats() raises -> Tuple[Int, Int]:
     ref b = _backend()
     if b:
         return b.value().stats(BATCH_POOL)
-    ref lib = _lib()
-    var req_fn = lib.get_function[c_long]("os_http_batch_requests")
-    var con_fn = lib.get_function[c_long]("os_http_batch_connects")
-    return Tuple(Int(req_fn()), Int(con_fn()))
+    return _transport.pool_stats(BATCH_POOL)
 
 
 def reset_batch_stats() raises:
@@ -924,17 +605,15 @@ def reset_batch_stats() raises:
     if b:
         b.value().reset_stats(BATCH_POOL)
         return
-    ref lib = _lib()
-    var reset_fn = lib.get_function[NoneType]("os_http_batch_reset_stats")
-    _ = reset_fn()
+    _transport.reset_pool_stats(BATCH_POOL)
 
 
 @fieldwise_init
 struct HttpClient(Copyable, Movable):
     """An HTTP client over a persistent, reused connection.
 
-    The client itself holds no socket: `pool` names a curl handle living in
-    the shim, and `SHARED_POOL` — the default — is the process-wide one. Two
+    The client itself holds no socket: `pool` names a set of connections, and
+    `SHARED_POOL` — the default — is the process-wide one. Two
     `HttpClient` values therefore share connections, which is what makes an
     Iceberg scan that opens a new `S3Client` per file cheap. With the default
     pool, threads may each make requests at once.
@@ -977,12 +656,11 @@ struct HttpClient(Copyable, Movable):
         var repeatable = self.retry.retry_non_idempotent or is_idempotent(
             method, headers
         )
-        var blob = header_blob(headers)
         var attempt = 0
         while True:
             try:
                 var resp = self._send(
-                    method, url, headers, blob, body, range_start, range_end
+                    method, url, headers, body, range_start, range_end
                 )
                 if attempt >= self.retry.max_retries or not repeatable:
                     return resp^
@@ -1008,15 +686,14 @@ struct HttpClient(Copyable, Movable):
         method: String,
         url: String,
         headers: List[Header],
-        blob: String,
         body: Span[UInt8, _],
         range_start: Int,
         range_end: Int,
     ) raises -> Response:
-        """One attempt, on the installed backend or the shim."""
-        ref b = _backend()
-        if b:
-            try:
+        """One attempt, on the installed backend or the built-in one."""
+        try:
+            ref b = _backend()
+            if b:
                 return b.value().request(
                     self.pool,
                     method,
@@ -1030,30 +707,29 @@ struct HttpClient(Copyable, Movable):
                     self.follow_redirects,
                     self.verify_tls,
                 )
-            except e:
-                raise Error(
-                    "objectstore.http: "
-                    + method
-                    + " "
-                    + url
-                    + " failed: "
-                    + String(e)
+            # `extend` copies a block; `List(span)` goes byte by byte.
+            var owned = List[UInt8](capacity=len(body))
+            owned.extend(body)
+            return from_evloop(
+                _transport.request(
+                    self.pool,
+                    evloop_request(
+                        method, url, headers, owned^, range_start, range_end
+                    ),
+                    self.timeout_ms,
+                    self.follow_redirects,
+                    self.verify_tls,
                 )
-        ref lib = _lib()
-        return _do_request(
-            lib,
-            self.pool,
-            method,
-            url,
-            blob,
-            body,
-            range_start,
-            range_end,
-            self.timeout_ms,
-            self.follow_redirects,
-            self.verify_tls,
-            _expect_len(method, range_start, range_end),
-        )
+            )
+        except e:
+            raise Error(
+                "objectstore.http: "
+                + method
+                + " "
+                + url
+                + " failed: "
+                + String(e)
+            )
 
     def request_many(
         self,
@@ -1065,13 +741,12 @@ struct HttpClient(Copyable, Movable):
         Like `request`, a status comes back as a `Response` and only a
         transport failure raises. A request that failed in transport or got
         a retryable answer is tried again on its own, under `self.retry`.
-        Batches are `GET`s and `HEAD`s, which are always safe to repeat. A
-        shim older than ABI 4 has no batches: then they run one by one.
+        Batches are `GET`s and `HEAD`s, which are always safe to repeat.
         """
         var out = List[Response](capacity=len(reqs))
         if len(reqs) == 0:
             return out^
-        if shim_abi() < 4 or len(reqs) == 1:
+        if len(reqs) == 1:
             for k in range(len(reqs)):
                 ref r = reqs[k]
                 out.append(
@@ -1092,9 +767,8 @@ struct HttpClient(Copyable, Movable):
                 reqs, self.timeout_ms, self.verify_tls, max_parallel
             )
         else:
-            ref lib = _lib()
             got = _run_batch(
-                lib, reqs, self.timeout_ms, self.verify_tls, max_parallel
+                reqs, self.timeout_ms, self.verify_tls, max_parallel
             )
         for k in range(len(reqs)):
             var again = True
@@ -1161,18 +835,3 @@ struct HttpClient(Copyable, Movable):
         self, url: String, headers: List[Header] = List[Header]()
     ) raises -> Response:
         return self.request("DELETE", url, headers)
-
-
-def curl_version() raises -> String:
-    """Libcurl's own version banner, e.g. `libcurl/8.9.1 OpenSSL/3.3.1 …`, or
-    the installed backend's."""
-    ref b = _backend()
-    if b:
-        return b.value().version()
-    ref lib = _lib()
-    return _do_curl_version(lib)
-
-
-def _do_curl_version(imm lib: OwnedDLHandle) raises -> String:
-    var version_fn = lib.get_function[Int]("os_http_curl_version")
-    return _read_cstring(Int(version_fn()))
