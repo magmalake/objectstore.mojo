@@ -30,7 +30,7 @@ every other `-march=native` build.
 If a general-purpose home ever appears, this belongs in hashes.mojo.
 """
 
-from std.ffi import external_call
+import libc
 from std.sys import inlined_assembly, llvm_intrinsic
 from std.sys.info import CompilationTarget
 
@@ -153,10 +153,7 @@ def _arm_sha2_at_runtime() -> Bool:
     comptime if CompilationTarget.is_macos():
         return True
     comptime if CompilationTarget.is_linux():
-        return (
-            external_call["getauxval", UInt64](UInt64(AT_HWCAP))
-            & UInt64(HWCAP_SHA2)
-        ) != UInt64(0)
+        return (libc.getauxval(AT_HWCAP) & HWCAP_SHA2) != 0
     return False
 
 
