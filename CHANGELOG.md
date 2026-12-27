@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.8.1 - 2026-12-26
+
+### Fixed
+
+- A process forked after a request no longer shares its parent's connections:
+  parent and children could read each other's responses (#69).
+
 ## 0.8.0 - 2026-12-26
 
 ### Breaking

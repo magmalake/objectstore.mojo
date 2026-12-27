@@ -24,6 +24,9 @@ from the rest of the library, so `http` can import it without a cycle.
 | `verify_tls=False`       | a pool whose `TlsConnector` skips verification      |
 | `follow_redirects`       | followed here, at most 5 hops (evloop never does)   |
 
+A forked child starts with empty pools (`_lock`): on an inherited connection,
+parent and child would read each other's answers.
+
 Each call runs on a fresh `evloop.Executor` on the calling thread: evloop's
 wakers belong to the thread that made the executor, and an executor costs a
 few syscalls, small beside a network round trip.
@@ -65,10 +68,17 @@ struct PooledHttp(Movable):
 
     var pool: HttpPool
     var verify: Bool
+    var pid: Int
+    """The process that made it, the only one that may use its connections."""
 
     def __init__(out self, verify: Bool) raises:
         self.verify = verify
+        self.pid = _getpid()
         self.pool = _new_http_pool(verify)
+
+
+def _getpid() -> Int:
+    return Int(external_call["getpid", Int32]())
 
 
 def _new_http_pool(verify: Bool) raises -> HttpPool:
@@ -79,6 +89,8 @@ def _new_http_pool(verify: Bool) raises -> HttpPool:
 
 struct _State(Movable):
     var lock: Int64
+    var pid: Int
+    """The process the pools' connections belong to."""
     var free: List[PooledHttp]
     var private: Dict[Int, HttpPool]
     """Private pools by id."""
@@ -94,6 +106,7 @@ struct _State(Movable):
 
     def __init__(out self):
         self.lock = 0
+        self.pid = _getpid()
         self.free = List[PooledHttp]()
         self.private = Dict[Int, HttpPool]()
         self.private_unverified = Dict[Int, HttpPool]()
@@ -104,6 +117,19 @@ struct _State(Movable):
         self.imds_blob = ""
         self.imds_refresh = 0
 
+    def drop_inherited(mut self, pid: Int):
+        """Empties every pool, in a child just forked. This closes only the
+        child's descriptors: evloop sends no TLS goodbye and never calls
+        `shutdown`, so the parent's connections carry on."""
+        self.pid = pid
+        self.free = List[PooledHttp]()
+        self.private_unverified = Dict[Int, HttpPool]()
+        var ids = List[Int]()
+        for id in self.private:
+            ids.append(id)
+        for id in ids:
+            self.private[id] = HttpPool()
+
 
 def _new_state() -> _State:
     return _State()
@@ -113,13 +139,18 @@ comptime _STATE = _Global["objectstore_transport_state", _new_state]
 
 
 def _lock() raises:
+    """Takes the state's lock; the first time in a forked child, also drops
+    the connections it inherited."""
     var st = _STATE.get_or_create_ptr()
     while True:
         var expected = Int64(0)
         if Atomic[Int64].compare_exchange(
             Pointer(to=st[].lock), expected, Int64(1)
         ):
-            return
+            break
+    var pid = _getpid()
+    if st[].pid != pid:
+        st[].drop_inherited(pid)
 
 
 def _unlock() raises:
@@ -152,7 +183,8 @@ def checkout_pool(verify: Bool) raises -> PooledHttp:
 def checkin_pool(var p: PooledHttp) raises:
     _lock()
     ref st = _STATE.get_or_create_ptr()[]
-    if len(st.free) < _MAX_FREE_POOLS:
+    # Lent before a fork and returned in the child: still the parent's.
+    if p.pid == st.pid and len(st.free) < _MAX_FREE_POOLS:
         st.free.append(p^)
         _unlock()
         return

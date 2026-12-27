@@ -5,6 +5,7 @@
 and answers every request with the protocol TLS negotiated (ALPN), in
 HTTP/1.1. A client that offers h2 gets h2 chosen, then an answer that isn't
 HTTP/2, and fails; one that offers only http/1.1 reads "http/1.1".
+/who/<name> answers <name> instead, for the test that forks.
 """
 import ssl
 import sys
@@ -19,6 +20,8 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         body = str(self.connection.selected_alpn_protocol()).encode()
+        if self.path.startswith("/who/"):
+            body = self.path[len("/who/"):].encode()
         self.send_response(200)
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

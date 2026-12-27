@@ -220,6 +220,9 @@ puts it back, so a thread that exits leaves its connections to the next. A
 private pool belongs to one thread at a time. A connection idle for 15 s, or
 closed by the server, is replaced.
 
+**Forking.** A forked process opens its own connections, whatever its parent
+had open; the parent keeps its own.
+
 The tests assert reuse from both ends rather than inferring it from a
 stopwatch: the client's own counter (`pool_stats` → `(requests,
 connections)`) and the test server counting the distinct client ports it saw.

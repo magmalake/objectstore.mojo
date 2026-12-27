@@ -1016,6 +1016,77 @@ def test_http_connection_reuse() raises:
     assert_true("count=1" in c.get(base + "/ports").text())
 
 
+def _forked_requests(c: HttpClient, base: String, who: Int) raises -> Int:
+    """What each child of `_check_fork` does; an exit status, 0 when right."""
+    reset_pool_stats(c.pool)
+    for k in range(40):
+        var name = String(who) + "-" + String(k)
+        var r = c.get(base + "/who/" + name)
+        if r.status != 200 or r.text() != name:
+            return 2  # someone else's answer
+        if k == 0 and pool_stats(c.pool)[1] != 1:
+            return 3  # rode the parent's connection
+    return 0
+
+
+def _check_fork(c: HttpClient, base: String) raises:
+    """Forks four children off a process with a pooled connection. Each must
+    connect for itself and read its own answers, and the parent must keep the
+    connection it had."""
+    assert_equal(c.get(base + "/who/parent").text(), "parent")
+    # A batch not yet started holds a pool from before the fork. The first
+    # child drops it, which must not hand that pool to the child's requests.
+    var held = Optional[RequestMany](None)
+    if c.pool == SHARED_POOL:
+        held = RequestMany(c, [BatchRequest.get(base + "/who/held")], 1)
+    var pids = List[c_int]()
+    for who in range(4):
+        var pid = external_call["fork", c_int]()
+        if pid == 0:
+            var status = 1
+            try:
+                if who == 0 and held:
+                    _ = held.take()
+                status = _forked_requests(c, base, who)
+            except e:
+                print("child", who, "of the fork test:", e)
+            external_call["_exit", NoneType](c_int(status))
+        assert_true(pid > 0, "fork failed")
+        pids.append(pid)
+    var bad = String()
+    for k in range(len(pids)):
+        var status: Array[c_int, 1] = [c_int(-1)]
+        _ = external_call["waitpid", c_int](
+            pids[k], status.unsafe_ptr(), c_int(0)
+        )
+        if status[0] != 0:
+            bad += " " + String(Int(status[0]) >> 8)
+    assert_equal(bad, "", "exit statuses of the children that failed")
+    _ = held^  # the parent takes its pool back
+    reset_pool_stats(c.pool)
+    assert_equal(c.get(base + "/who/parent").text(), "parent")
+    assert_equal(pool_stats(c.pool)[1], 0, "the parent had to reconnect")
+
+
+def test_http_fork() raises:
+    """Forked processes never share a connection, over http and https, in the
+    shared pool and in private ones (#69)."""
+    var bases = [_http_base(), getenv("OBJECTSTORE_TEST_TLS", "")]
+    for base in bases:
+        if base == "":
+            print("SKIP part of test_http_fork: no server")
+            continue
+        var c = _once()
+        c.verify_tls = False
+        _check_fork(c, base)
+        c.pool = new_connection_pool()
+        _check_fork(c, base)
+        if base.startswith("http://"):
+            c.verify_tls = True
+            _check_fork(c, base)
+        free_connection_pool(c.pool)
+
+
 def test_http_offers_only_http1() raises:
     """Against a server that prefers HTTP/2, single requests and batches
     still use HTTP/1.1: HTTP/2 would put a whole batch on one connection.
