@@ -18,6 +18,7 @@ Routes:
                   arrival order) — what the transport added, not just what the
                   caller asked for. The last such request is kept, and
                   GET /headers-last answers it again.
+  /who/<name>     answers <name>
   /status/<code>  answers with that status and a short body
   /slow?ms=N      sleeps N milliseconds first (timeout tests)
   /noclen         a chunked response, so Content-Length is absent
@@ -157,6 +158,9 @@ class Handler(BaseHTTPRequestHandler):
         if path.startswith("/slow"):
             time.sleep(int(params.get("ms", "1000")) / 1000.0)
             return self._send(200, b"slow")
+
+        if path.startswith("/who/"):
+            return self._send(200, path[len("/who/"):].encode("ascii"), "text/plain")
 
         if path.startswith("/status/"):
             code = int(path.rsplit("/", 1)[1])
