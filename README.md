@@ -1,6 +1,6 @@
 # objectstore.mojo
 
-[![mojoshelf](https://mojoshelf.org/badge/objectstore-mojo.svg)](https://mojoshelf.org/tins/objectstore-mojo) [![mojo nightly](https://mojoshelf.org/badge/objectstore-mojo/nightly.svg)](https://mojoshelf.org/tins/objectstore-mojo) [![Used by](https://mojourney.dev/badge/magmalake/objectstore.mojo/used-by.svg)](https://mojourney.dev/repos/magmalake/objectstore.mojo#used-by) [![Mojo version](https://mojourney.dev/badge/magmalake/objectstore.mojo/mojo.svg)](https://mojourney.dev/repos/magmalake/objectstore.mojo)
+[![Mojo Forge](https://img.shields.io/badge/Mojo_Forge-objectstore-0ea5e9)](https://prefix.dev/channels/mojo-forge/packages/objectstore) [![Used by](https://mojourney.dev/badge/magmalake/objectstore.mojo/used-by.svg)](https://mojourney.dev/repos/magmalake/objectstore.mojo#used-by) [![Mojo version](https://mojourney.dev/badge/magmalake/objectstore.mojo/mojo.svg)](https://mojourney.dev/repos/magmalake/objectstore.mojo)
 
 Storage and HTTP for Apache Iceberg tables in Mojo: a `FileIO` abstraction over
 local files, HTTP(S) range reads and S3, with the HTTP transport the rest of the
@@ -28,13 +28,16 @@ $ objectstore-mojo presign s3://warehouse/data/f.parquet 900
 
 ## Install
 
+`objectstore` is on [Mojo Forge](https://forge.mojolang.org), prebuilt for macOS (Apple silicon) and Linux (x86-64). It needs exactly Mojo 1.3.0:
+
 ```sh
-pixi shelf add objectstore-mojo
+pixi init app -c conda-forge -c https://conda.modular.com/max -c https://forge.mojolang.org && cd app
+pixi add "mojo-compiler==1.3.0" "https://forge.mojolang.org::objectstore"
 ```
 
-Working with a coding agent? `npx skills add mojoshelf/mojoshelf --skill mojoshelf-consume --yes` teaches it to find and install tins itself — it installs the `shelf` CLI too.
-
-That resolves the tin from [mojoshelf](https://mojoshelf.org) and adds it — along with the tins it depends on — as **pixi git source dependencies**. magmalake tins are not published to a conda channel, so `pixi add objectstore-mojo` will not find them.
+[mojoshelf](https://mojoshelf.org) has `objectstore-mojo` 0.7.3, which `pixi shelf add objectstore-mojo`
+builds from source. Newer versions are only on Mojo Forge. Use one or the other in a project: they install
+the same files.
 
 ## The HTTP transport
 
