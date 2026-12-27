@@ -34,7 +34,8 @@ few syscalls, small beside a network round trip.
 
 from std.atomic import Atomic
 from std.collections import Dict
-from std.ffi import _Global, external_call
+import libc
+from std.ffi import _Global
 from std.os import getenv
 from std.time import monotonic
 
@@ -78,7 +79,7 @@ struct PooledHttp(Movable):
 
 
 def _getpid() -> Int:
-    return Int(external_call["getpid", Int32]())
+    return Int(libc.getpid())
 
 
 def _new_http_pool(verify: Bool) raises -> HttpPool:
@@ -472,10 +473,8 @@ def proxy_note(url: Url) -> String:
 
 def epoch_now() raises -> Int:
     """Seconds since the Unix epoch: `std.time` has only a monotonic clock."""
-    # Declared as objectstore's blockcache declares it: Mojo allows one
-    # signature per C symbol in a program.
-    var ts = SIMD[DType.int64, 2](0)
-    _ = external_call["clock_gettime", Int32](Int32(0), Pointer(to=ts))
+    var ts = Array[Int64, 2](fill=0)
+    _ = libc.clock_gettime(0, ts.unsafe_ptr())
     return Int(ts[0])
 
 

@@ -666,7 +666,7 @@ mojo build my.mojo -I ../objectstore.mojo/src
 ```
 
 CI for a consumer therefore has to check this repo out next to its own, with
-[evloop.mojo](https://github.com/magmalake/evloop.mojo) (`-I ../evloop.mojo/src`)
+[evloop.mojo](https://github.com/magmalake/evloop.mojo) and [libc.mojo](https://github.com/magmalake/libc.mojo) (`-I ../evloop.mojo/src -I ../libc.mojo/src`)
 and `openssl` 3.x in the environment, or depend on the `objectstore-mojo`
 package, which brings both.
 

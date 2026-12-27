@@ -2,6 +2,13 @@
 
 ## Unreleased
 
+## 0.8.2 - 2026-12-26
+
+### Changed
+
+- Calls C through the [`libc`](https://github.com/magmalake/libc.mojo) package. A program that declares the same C functions itself has to use `libc` too: Mojo accepts one signature per function.
+- Pins evloop-mojo 0.2.0.
+
 ## 0.8.1 - 2026-12-26
 
 ### Fixed

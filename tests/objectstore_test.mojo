@@ -10,7 +10,8 @@ from std.atomic import Atomic
 from std.collections import Dict
 from std.os import getenv, setenv, unsetenv
 from std.os.path import exists as path_exists
-from std.ffi import OwnedDLHandle, c_int, c_size_t, external_call
+import libc
+from std.ffi import OwnedDLHandle, c_int, c_size_t
 from std.subprocess import run
 from std.sys import exit
 from std.sys.info import CompilationTarget
@@ -1041,7 +1042,7 @@ def _check_fork(c: HttpClient, base: String) raises:
         held = RequestMany(c, [BatchRequest.get(base + "/who/held")], 1)
     var pids = List[c_int]()
     for who in range(4):
-        var pid = external_call["fork", c_int]()
+        var pid = libc.fork()
         if pid == 0:
             var status = 1
             try:
@@ -1050,15 +1051,13 @@ def _check_fork(c: HttpClient, base: String) raises:
                 status = _forked_requests(c, base, who)
             except e:
                 print("child", who, "of the fork test:", e)
-            external_call["_exit", NoneType](c_int(status))
+            libc._exit(c_int(status))
         assert_true(pid > 0, "fork failed")
         pids.append(pid)
     var bad = String()
     for k in range(len(pids)):
         var status: Array[c_int, 1] = [c_int(-1)]
-        _ = external_call["waitpid", c_int](
-            pids[k], status.unsafe_ptr(), c_int(0)
-        )
+        _ = libc.waitpid(pids[k], status.unsafe_ptr(), 0)
         if status[0] != 0:
             bad += " " + String(Int(status[0]) >> 8)
     assert_equal(bad, "", "exit statuses of the children that failed")
@@ -3160,25 +3159,15 @@ def test_block_cache_threads() raises:
     var tids = List[UInt64]()
     for t in range(8):
         var tid = UInt64(0)
-        var rc = external_call[
-            "pthread_create",
-            c_int,
-            Pointer[UInt64, MutUnsafeUntrackedOrigin],
-            Int,
-            def(_OpaquePtr) thin -> _OpaquePtr,
-            _OpaquePtr,
-        ](
-            Pointer[UInt64, MutUnsafeUntrackedOrigin](
-                unsafe_from_address=Int(Pointer(to=tid))
-            ),
-            0,
+        var rc = libc.pthread_create(
+            Pointer(to=tid),
             _reader_thread,
             _OpaquePtr(unsafe_from_address=Int(Pointer(to=ctxs[t]))),
         )
         assert_equal(Int(rc), 0)
         tids.append(tid)
     for t in range(8):
-        _ = external_call["pthread_join", c_int, UInt64, Int](tids[t], 0)
+        _ = libc.pthread_join(tids[t])
     for t in range(8):
         assert_equal(ctxs[t].failures, 0)
     var st = cache.stats()
@@ -3234,25 +3223,15 @@ def _run_http_threads(mut ctxs: List[_HttpThreadCtx]) raises:
     var tids = List[UInt64]()
     for t in range(len(ctxs)):
         var tid = UInt64(0)
-        var rc = external_call[
-            "pthread_create",
-            c_int,
-            Pointer[UInt64, MutUnsafeUntrackedOrigin],
-            Int,
-            def(_OpaquePtr) thin -> _OpaquePtr,
-            _OpaquePtr,
-        ](
-            Pointer[UInt64, MutUnsafeUntrackedOrigin](
-                unsafe_from_address=Int(Pointer(to=tid))
-            ),
-            0,
+        var rc = libc.pthread_create(
+            Pointer(to=tid),
             _http_thread,
             _OpaquePtr(unsafe_from_address=Int(Pointer(to=ctxs[t]))),
         )
         assert_equal(Int(rc), 0)
         tids.append(tid)
     for t in range(len(tids)):
-        _ = external_call["pthread_join", c_int, UInt64, Int](tids[t], 0)
+        _ = libc.pthread_join(tids[t])
     for t in range(len(ctxs)):
         assert_equal(ctxs[t].failures, 0)
 
@@ -3868,7 +3847,7 @@ resident and the peak grew by about 400 MiB."""
 def _peak_rss_bytes() -> Int:
     """The process's peak resident size, from getrusage."""
     var usage = List[Int64](length=32, fill=0)
-    _ = external_call["getrusage", c_int](c_int(0), usage.unsafe_ptr())
+    _ = libc.getrusage(0, usage.unsafe_ptr())
     # ru_maxrss follows two struct timevals: bytes on macOS, KiB on Linux.
     comptime if CompilationTarget.is_macos():
         return Int(usage[4])

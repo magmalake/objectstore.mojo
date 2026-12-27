@@ -57,7 +57,8 @@ Off unless `block-cache.directory` is set; see `BlockCacheConfig`.
 
 from std.atomic import Atomic
 from std.collections import Dict
-from std.ffi import _Global, external_call
+import libc
+from std.ffi import _Global
 from std.memory import OwnedPointer
 from std.os import listdir, makedirs, remove, stat
 from std.os.path import exists as path_exists
@@ -385,25 +386,15 @@ def _state_at(address: Int) -> Pointer[_State, MutUnsafeUntrackedOrigin]:
 # ---------------------------------------------------------------------------
 
 
-def _cstr(s: String) -> List[UInt8]:
-    var out = List[UInt8](capacity=s.byte_length() + 1)
-    out.extend(s.as_bytes())
-    out.append(0)
-    return out^
-
-
 def _rename(src: String, dst: String) raises:
-    var a = _cstr(src)
-    var b = _cstr(dst)
-    var rc = external_call["rename", Int32](a.unsafe_ptr(), b.unsafe_ptr())
-    _ = a^
-    _ = b^
-    if rc != 0:
+    var a = src
+    var b = dst
+    if libc.rename(a.as_c_string_span(), b.as_c_string_span()) != 0:
         raise Error("objectstore.blockcache: cannot rename " + src)
 
 
 def _getpid() -> Int:
-    return Int(external_call["getpid", Int32]())
+    return Int(libc.getpid())
 
 
 def _remove_quietly(path: String):
@@ -454,8 +445,8 @@ def _object_block_key(name: String) -> String:
 def _now_ns() -> Int:
     """Wall-clock nanoseconds since the epoch (`CLOCK_REALTIME`, 0 on macOS
     and Linux), the clock file mtimes are on."""
-    var ts = SIMD[DType.int64, 2](0)
-    _ = external_call["clock_gettime", Int32](Int32(0), Pointer(to=ts))
+    var ts = Array[Int64, 2](fill=0)
+    _ = libc.clock_gettime(0, ts.unsafe_ptr())
     return Int(ts[0]) * 1_000_000_000 + Int(ts[1])
 
 
@@ -529,28 +520,18 @@ looks in `.procs/` again (see `BlockCache._shared`)."""
 
 
 def _fd_open(path: String) -> Int32:
-    """`openat(AT_FDCWD, path, O_RDWR)`, -1 if it fails. Not `open`, which
-    the standard library already declares with another signature, and never
-    with `O_CREAT`: both are variadic, and a mode would not be passed right.
-    """
-    var c = _cstr(path)
-    var cwd: Int32
-    comptime if CompilationTarget.is_macos():
-        cwd = -2
-    else:
-        cwd = -100
-    var fd = external_call["openat", Int32](cwd, c.unsafe_ptr(), _O_RDWR)
-    _ = c^
-    return fd
+    """`open(path, O_RDWR)`, -1 if it fails."""
+    var c = path
+    return libc.open(c.as_c_string_span(), _O_RDWR)
 
 
 def _fd_close(fd: Int32):
     if fd >= 0:
-        _ = external_call["close", Int32](fd)
+        _ = libc.close(fd)
 
 
 def _flock(fd: Int32, op: Int32) -> Bool:
-    return external_call["flock", Int32](fd, op) == 0
+    return libc.flock(fd, op) == 0
 
 
 def _create_empty(path: String) -> Bool:
@@ -565,9 +546,8 @@ def _create_empty(path: String) -> Bool:
 
 def _touch(path: String):
     """Sets the file's mtime to now; nothing if it has gone."""
-    var c = _cstr(path)
-    _ = external_call["utimes", Int32](c.unsafe_ptr(), Int(0))
-    _ = c^
+    var c = path
+    _ = libc.utimes(c.as_c_string_span())
 
 
 def _held(path: String) -> Bool:
@@ -843,10 +823,8 @@ def free_bytes(path: String) raises -> Int:
     `f_bavail` at 32. Both are little-endian.
     """
     var buf = List[UInt8](length=512, fill=0)
-    var c = _cstr(path)
-    var rc = external_call["statvfs", Int32](c.unsafe_ptr(), buf.unsafe_ptr())
-    _ = c^
-    if rc != 0:
+    var c = path
+    if libc.statvfs(c.as_c_string_span(), buf.unsafe_ptr()) != 0:
         raise Error("objectstore.blockcache: statvfs failed for " + path)
     var frsize: Int
     var avail: Int
