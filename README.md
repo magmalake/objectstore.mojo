@@ -35,10 +35,6 @@ pixi init app -c conda-forge -c https://conda.modular.com/max -c https://forge.m
 pixi add "mojo-compiler==1.3.0" "https://forge.mojolang.org::objectstore"
 ```
 
-[mojoshelf](https://mojoshelf.org) has `objectstore-mojo` 0.7.3, which `pixi shelf add objectstore-mojo`
-builds from source. Newer versions are only on Mojo Forge. Use one or the other in a project: they install
-the same files.
-
 ## The HTTP transport
 
 [evloop](https://github.com/magmalake/evloop.mojo) underneath: flare's reactor
