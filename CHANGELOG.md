@@ -2,6 +2,21 @@
 
 ## Unreleased
 
+## 0.8.3 - 2026-12-31
+
+### Changed
+
+- Pins evloop-mojo 0.3.0, which takes TLS from the
+  [`tls`](https://github.com/magmalake/tls.mojo) package. Large downloads over
+  https are faster. A program built with `-I ../evloop.mojo/src` needs
+  `-I ../tls.mojo/src` too.
+
+### Fixed
+
+- A server that closes an https connection while a request is being sent is an
+  error on Linux too. It raised `SIGPIPE`, which ended a program that doesn't
+  ignore it.
+
 ## 0.8.2 - 2026-12-26
 
 ### Changed
