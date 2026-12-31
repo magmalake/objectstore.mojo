@@ -38,8 +38,9 @@ pixi add "mojo-compiler==1.3.0" "https://forge.mojolang.org::objectstore"
 ## The HTTP transport
 
 [evloop](https://github.com/magmalake/evloop.mojo) underneath: flare's reactor
-and poll-based futures, an HTTP/1.1 client, and TLS through OpenSSL 3, loaded
-with `dlopen` at the first https request. There is no C to build and no
+and poll-based futures, an HTTP/1.1 client, and TLS from
+[tls](https://github.com/magmalake/tls.mojo), which loads OpenSSL 3 with
+`dlopen` at the first https request. There is no C to build and no
 libcurl (0.7 and earlier used it through a C shim). `openssl`, with its CA
 bundle, comes in as a run dependency of `evloop-mojo`.
 
@@ -665,9 +666,10 @@ mojo build my.mojo -I ../objectstore.mojo/src
 ```
 
 CI for a consumer therefore has to check this repo out next to its own, with
-[evloop.mojo](https://github.com/magmalake/evloop.mojo) and [libc.mojo](https://github.com/magmalake/libc.mojo) (`-I ../evloop.mojo/src -I ../libc.mojo/src`)
+[evloop.mojo](https://github.com/magmalake/evloop.mojo), [libc.mojo](https://github.com/magmalake/libc.mojo) and [tls.mojo](https://github.com/magmalake/tls.mojo)
+(`-I ../evloop.mojo/src -I ../libc.mojo/src -I ../tls.mojo/src`)
 and `openssl` 3.x in the environment, or depend on the `objectstore-mojo`
-package, which brings both.
+package, which brings them all.
 
 ## License
 

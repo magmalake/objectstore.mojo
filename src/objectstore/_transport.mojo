@@ -3,7 +3,7 @@
 
 evloop is flare's reactor and futures (github.com/ehsanmok/flare, MIT, Ehsan
 M. Kermani) taken out of its HTTP server, plus a small HTTP/1.1 client and
-TLS over OpenSSL 3 loaded with `dlopen`. Every request is an evloop
+TLS over the `tls` package (OpenSSL 3, loaded with `dlopen`). Every request is an evloop
 `HttpCall`, and a batch is one `JoinAll` that keeps `max_parallel` of them in
 flight on one thread.
 
